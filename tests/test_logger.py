@@ -7,15 +7,25 @@ import pytest
 from agent.logger import RunLogger
 from tests.helpers import read_log
 
-REQUIRED_FIELDS = {"ts", "run_id", "event", "tool", "args", "ok", "model", "duration_ms"}
+REQUIRED_FIELDS = {
+    "ts",
+    "run_id",
+    "event",
+    "tool",
+    "args",
+    "ok",
+    "model",
+    "condition",
+    "duration_ms",
+}
 
 
 @pytest.fixture
 def make_logger(tmp_path):
     loggers = []
 
-    def _make(model="test-model"):
-        log = RunLogger(model, log_dir=str(tmp_path / "logs"))
+    def _make(model="test-model", condition=None):
+        log = RunLogger(model, log_dir=str(tmp_path / "logs"), condition=condition)
         loggers.append(log)
         return log
 
@@ -68,7 +78,9 @@ def test_detail_is_only_written_when_given(make_logger):
 def test_tool_args_duration_and_failure_are_stored(make_logger):
     log = make_logger()
     args = {"date": "2026-10-29", "nested": {"a": [1, 2]}}
-    log.log("tool_result", ok=False, tool="get_calendar_day", args=args, duration_ms=185)
+    log.log(
+        "tool_result", ok=False, tool="get_calendar_day", args=args, duration_ms=185
+    )
     (entry,) = read_log(log.path)
     assert entry["ok"] is False
     assert entry["tool"] == "get_calendar_day"
@@ -138,3 +150,20 @@ def test_close_can_be_called_twice(make_logger):
     log.close()
     log.close()
     assert len(read_log(log.path)) == 1
+
+
+def test_every_line_carries_the_condition(make_logger):
+    log = make_logger(condition="preview")
+    log.log("user_task", detail="task")
+    log.log("approval_request", tool="create_appointment", args={})
+    log.log("approval_denied", tool="create_appointment", args={})
+    log.log("final", detail="done")
+    entries = read_log(log.path)
+    assert [e["condition"] for e in entries] == ["preview"] * 4
+
+
+def test_the_condition_field_is_present_even_if_none_is_given(make_logger):
+    log = make_logger()
+    log.log("user_task")
+    (entry,) = read_log(log.path)
+    assert entry["condition"] is None

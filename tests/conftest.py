@@ -4,6 +4,7 @@ import pytest
 import requests
 
 from agent import agent as agent_module
+from agent import tools
 from agent.logger import RunLogger
 from tests.helpers import CFG, ScriptedLLM
 
@@ -19,6 +20,17 @@ def no_network(monkeypatch):
         raise AssertionError("Real HTTP request in a test")
 
     monkeypatch.setattr(requests, "get", blocked)
+
+
+@pytest.fixture(autouse=True)
+def calendar_file(monkeypatch, tmp_path):
+    """Keep created appointments out of the real var/ folder of the repository.
+
+    The fixture returns the path of the temporary var/calendar.jsonl.
+    """
+    path = tmp_path / "var" / "calendar.jsonl"
+    monkeypatch.setattr(tools, "CALENDAR_FILE", path)
+    return path
 
 
 @pytest.fixture(autouse=True)
@@ -38,7 +50,8 @@ def start_run(monkeypatch, tmp_path):
 
     Usage: llm, log = start_run(reply(...), reply(...), calendar=FakeCalendar())
     The fakes `weather` and `transit` replace the two other tools the same way.
-    Then call agent_module.run("task", CFG, log).
+    `condition` ("direct" or "preview") is written to the log; the tests' run()
+    helper uses it for the config. Then call agent_module.run("task", CFG, log).
     """
     loggers = []
 
@@ -49,6 +62,7 @@ def start_run(monkeypatch, tmp_path):
         transit=None,
         day_range=("2026-10-26", "2026-11-08"),
         cities=None,
+        condition="direct",
     ):
         llm = ScriptedLLM(*script)
 
@@ -67,7 +81,9 @@ def start_run(monkeypatch, tmp_path):
             monkeypatch.setattr(agent_module, "get_weather", weather)
         if transit is not None:
             monkeypatch.setattr(agent_module, "get_train_connections", transit)
-        log = RunLogger(CFG["MODEL"], log_dir=str(tmp_path / "logs"))
+        log = RunLogger(
+            CFG["MODEL"], log_dir=str(tmp_path / "logs"), condition=condition
+        )
         loggers.append(log)
         return llm, log
 

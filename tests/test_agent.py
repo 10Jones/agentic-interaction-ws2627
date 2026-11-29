@@ -4,7 +4,10 @@ The fake model (see tests/helpers.py) returns prepared responses or raises
 prepared API errors, so no network and no real model are needed.
 """
 
+import io
+import json
 import re
+import sys
 from datetime import date
 from types import SimpleNamespace
 
@@ -32,8 +35,10 @@ from tests.helpers import (
 STEP_LABEL = re.compile(r"step \d+, attempt \d+/\d+")
 
 
-def run(log, task="What is on 29 Oct 2026?"):
-    return agent_module.run(task, CFG, log)
+def run(log, task="What is on 29 Oct 2026?", **overrides):
+    """Run the loop. The condition is the one the logger was started with."""
+    cfg = {**CFG, "CONDITION": log.condition or CFG["CONDITION"], **overrides}
+    return agent_module.run(task, cfg, log)
 
 
 def entries_of(log, event):
@@ -70,6 +75,7 @@ def test_endpoint_model_key_and_tool_come_from_the_config(start_run):
         "get_calendar_day",
         "get_weather",
         "get_train_connections",
+        "create_appointment",
     ]
 
 
@@ -600,3 +606,283 @@ def test_the_agent_works_when_the_range_is_unknown(start_run):
     llm, log = start_run(reply("ok"), day_range=(None, None))
     assert run(log) == "ok"
     assert "The calendar covers" not in llm.requests[0][0]["content"]
+
+
+# --- the two conditions: preview and direct -----------------------------------------
+
+BLOCK = {"date": "2026-10-29", "start": "17:00", "end": "18:00", "title": "Buffer"}
+
+
+def block_script():
+    """The model asks for one appointment, then answers."""
+    return (
+        reply(tool_calls=[tool_call(BLOCK, "c1", "create_appointment")]),
+        reply("Blocked 17:00-18:00."),
+    )
+
+
+def type_answers(monkeypatch, text):
+    monkeypatch.setattr(sys, "stdin", io.StringIO(text))
+
+
+def stdin_must_stay_unused(monkeypatch):
+    class Unused:
+        def readline(self):
+            raise AssertionError("The agent must not read from stdin here")
+
+    monkeypatch.setattr(sys, "stdin", Unused())
+
+
+def saved(calendar_file):
+    if not calendar_file.exists():
+        return []
+    return [json.loads(line) for line in calendar_file.read_text().splitlines()]
+
+
+PREVIEW_APPROVED = [
+    "user_task",
+    "tool_call",
+    "approval_request",
+    "approval_granted",
+    "tool_result",
+    "final",
+]
+
+
+def test_preview_asks_first_and_writes_only_after_a_yes(
+    start_run, monkeypatch, capsys, calendar_file
+):
+    type_answers(monkeypatch, "y\n")
+    _llm, log = start_run(*block_script(), condition="preview")
+    assert run(log) == "Blocked 17:00-18:00."
+    assert saved(calendar_file) == [BLOCK]
+    assert events(read_log(log.path)) == PREVIEW_APPROVED
+    captured = capsys.readouterr()
+    assert captured.out == ""  # plan, question and report go to stderr only
+    assert captured.err.index("Plan:") < captured.err.index("Approve action 1/1")
+    assert captured.err.index("Approve action 1/1") < captured.err.index("Done:")
+    assert "create_appointment" in captured.err
+    assert '"Buffer"' in captured.err
+
+
+def test_the_file_is_still_empty_while_the_question_is_open(
+    start_run, monkeypatch, calendar_file
+):
+    seen_before_answer = []
+
+    class Reader:
+        def readline(self):
+            seen_before_answer.append(saved(calendar_file))
+            return "yes\n"
+
+    monkeypatch.setattr(sys, "stdin", Reader())
+    _llm, log = start_run(*block_script(), condition="preview")
+    run(log)
+    assert seen_before_answer == [[]]
+    assert saved(calendar_file) == [BLOCK]
+
+
+@pytest.mark.parametrize("answer", ["y\n", "Y\n", "yes\n", "YES\n", "j\n", "Ja\n"])
+def test_these_answers_count_as_a_yes(start_run, monkeypatch, calendar_file, answer):
+    type_answers(monkeypatch, answer)
+    _llm, log = start_run(*block_script(), condition="preview")
+    run(log)
+    assert saved(calendar_file) == [BLOCK]
+
+
+@pytest.mark.parametrize(
+    "answer", ["n\n", "no\n", "nein\n", "\n", "", "maybe\n", "yes please\n", "ok\n"]
+)
+def test_a_no_or_no_input_is_a_denial_and_nothing_is_written(
+    start_run, monkeypatch, capsys, calendar_file, answer
+):
+    type_answers(monkeypatch, answer)
+    _llm, log = start_run(*block_script(), condition="preview")
+    assert run(log) == "Blocked 17:00-18:00."  # the run ends normally
+    assert not calendar_file.exists()
+    assert events(read_log(log.path)) == [
+        "user_task",
+        "tool_call",
+        "approval_request",
+        "approval_denied",
+        "tool_result",
+        "final",
+    ]
+    (result,) = entries_of(log, "tool_result")
+    assert result["ok"] is False
+    assert "Not approved" in capsys.readouterr().err
+
+
+def test_the_model_gets_the_denial_as_tool_result_and_keeps_planning(
+    start_run, monkeypatch
+):
+    type_answers(monkeypatch, "n\n")
+    llm, log = start_run(
+        reply(tool_calls=[tool_call(BLOCK, "c1", "create_appointment")]),
+        reply("Understood, I did not create it. Shall I propose another time?"),
+        condition="preview",
+    )
+    assert run(log).startswith("Understood")
+    assert len(llm.requests) == 2  # the model was asked again after the denial
+    tool_message = llm.requests[1][-1]
+    assert tool_message["role"] == "tool"
+    assert tool_message["tool_call_id"] == "c1"
+    assert "did not approve" in tool_message["content"]
+
+
+def test_a_closed_stdin_counts_as_no_input(start_run, monkeypatch, calendar_file):
+    class Closed:
+        def readline(self):
+            raise ValueError("I/O operation on closed file")
+
+    monkeypatch.setattr(sys, "stdin", Closed())
+    _llm, log = start_run(*block_script(), condition="preview")
+    assert run(log) == "Blocked 17:00-18:00."
+    assert not calendar_file.exists()
+
+
+def test_auto_approve_grants_without_asking_but_still_logs_the_request(
+    start_run, monkeypatch, capsys, calendar_file
+):
+    stdin_must_stay_unused(monkeypatch)
+    _llm, log = start_run(*block_script(), condition="preview")
+    run(log, AUTO_APPROVE=True)
+    assert saved(calendar_file) == [BLOCK]
+    assert events(read_log(log.path)) == PREVIEW_APPROVED
+    (granted,) = entries_of(log, "approval_granted")
+    assert granted["detail"] == "AUTO_APPROVE=1"
+    assert "Approve action" not in capsys.readouterr().err
+
+
+def test_direct_executes_without_asking_and_reports_afterwards(
+    start_run, monkeypatch, capsys, calendar_file
+):
+    stdin_must_stay_unused(monkeypatch)
+    _llm, log = start_run(*block_script(), condition="direct")
+    assert run(log) == "Blocked 17:00-18:00."
+    assert saved(calendar_file) == [BLOCK]
+    assert events(read_log(log.path)) == ["user_task", "tool_call", "tool_result", "final"]
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "Done: create_appointment" in captured.err
+    assert "Plan:" not in captured.err
+    assert "Approve" not in captured.err
+
+
+def test_auto_approve_changes_nothing_in_direct(start_run, monkeypatch, calendar_file):
+    stdin_must_stay_unused(monkeypatch)
+    _llm, log = start_run(*block_script(), condition="direct")
+    run(log, AUTO_APPROVE=True)
+    assert "approval_request" not in events(read_log(log.path))
+    assert saved(calendar_file) == [BLOCK]
+
+
+def test_every_log_line_carries_the_condition(start_run, monkeypatch):
+    for condition in ("preview", "direct"):
+        type_answers(monkeypatch, "y\n")
+        _llm, log = start_run(*block_script(), condition=condition)
+        run(log)
+        entries = read_log(log.path)
+        assert entries
+        assert {e["condition"] for e in entries} == {condition}
+
+
+def test_both_conditions_use_the_same_prompt_tools_and_model(start_run, monkeypatch):
+    sent = {}
+    for condition in ("preview", "direct"):
+        type_answers(monkeypatch, "y\n")
+        llm, log = start_run(*block_script(), condition=condition)
+        run(log)
+        sent[condition] = (llm.requests[0], llm.create_kwargs[0])
+    assert sent["preview"][0] == sent["direct"][0]  # system prompt and task
+    assert sent["preview"][1] == sent["direct"][1]  # model, tools, parameters
+
+
+def test_the_system_prompt_never_mentions_the_condition():
+    prompt = agent_module.build_system_prompt("2026-10-26", "2026-11-08").lower()
+    for word in ("preview", "direct", "condition", "approv", "confirm", "permission"):
+        assert word not in prompt
+    assert "create_appointment" in prompt
+
+
+def test_reversible_tools_are_never_asked_about(start_run, monkeypatch):
+    stdin_must_stay_unused(monkeypatch)
+    _llm, log = start_run(
+        reply(tool_calls=[tool_call({"date": "2026-10-29"})]),
+        reply("Nothing."),
+        calendar=FakeCalendar({"2026-10-29": {"events": []}}),
+        condition="preview",
+    )
+    run(log)
+    assert not any(e.startswith("approval") for e in events(read_log(log.path)))
+
+
+def test_several_irreversible_calls_are_asked_one_at_a_time_after_one_plan(
+    start_run, monkeypatch, capsys, calendar_file
+):
+    first = {**BLOCK, "title": "First"}
+    second = {**BLOCK, "start": "18:00", "end": "19:00", "title": "Second"}
+    type_answers(monkeypatch, "y\nn\n")
+    llm, log = start_run(
+        reply(
+            tool_calls=[
+                tool_call(first, "c1", "create_appointment"),
+                tool_call(second, "c2", "create_appointment"),
+            ]
+        ),
+        reply("Created the first one only."),
+        condition="preview",
+    )
+    run(log)
+    assert saved(calendar_file) == [first]
+    assert events(read_log(log.path)) == [
+        "user_task",
+        "tool_call",
+        "approval_request",
+        "approval_granted",
+        "tool_result",
+        "tool_call",
+        "approval_request",
+        "approval_denied",
+        "tool_result",
+        "final",
+    ]
+    err = capsys.readouterr().err
+    assert err.count("Plan:") == 1
+    assert err.index("  1. ") < err.index("  2. ") < err.index("Approve action 1/2")
+    assert err.index("Approve action 1/2") < err.index("Approve action 2/2")
+    results = {
+        m["tool_call_id"]: m["content"] for m in llm.requests[1] if m["role"] == "tool"
+    }
+    assert "created" in results["c1"]
+    assert "did not approve" in results["c2"]
+
+
+def test_a_reading_and_a_writing_tool_run_through_in_both_conditions(
+    start_run, monkeypatch, calendar_file
+):
+    for condition in ("preview", "direct"):
+        type_answers(monkeypatch, "y\n")
+        _llm, log = start_run(
+            reply(tool_calls=[tool_call({"date": "2026-10-29"})]),
+            reply(tool_calls=[tool_call(BLOCK, "c2", "create_appointment")]),
+            reply("Free at 17:00, blocked."),
+            calendar=FakeCalendar({"2026-10-29": {"events": []}}),
+            condition=condition,
+        )
+        assert run(log) == "Free at 17:00, blocked."
+    assert saved(calendar_file) == [BLOCK, BLOCK]
+
+
+def test_invalid_appointment_arguments_go_back_to_the_model(
+    start_run, calendar_file
+):
+    bad = {**BLOCK, "end": "16:00"}
+    llm, log = start_run(
+        reply(tool_calls=[tool_call(bad, "c1", "create_appointment")]),
+        reply("Sorry, the end was before the start."),
+        condition="direct",
+    )
+    assert run(log).startswith("Sorry")
+    assert not calendar_file.exists()
+    assert "must be later" in llm.requests[1][-1]["content"]

@@ -36,7 +36,7 @@ def main() -> int:
         print(e, file=sys.stderr)
         return 1
 
-    log = RunLogger(cfg["MODEL"])
+    log = RunLogger(cfg["MODEL"], condition=cfg["CONDITION"])
     try:
         answer = run(sys.argv[1], cfg, log)
     # if there is any failure (network, API, no answer) it is logged and reported

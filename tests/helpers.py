@@ -14,6 +14,8 @@ CFG = {
     "MODEL": "test-model",
     "OPENAI_API_KEY": "test-key",
     "DATA_BASE_URL": "https://data.test/v1",
+    "CONDITION": "direct",
+    "AUTO_APPROVE": False,
 }
 
 _REQUEST = httpx2.Request("POST", "https://llm.test/v1/chat/completions")

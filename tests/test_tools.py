@@ -1,5 +1,8 @@
 """Tests for agent/tools.py. All HTTP traffic is faked."""
 
+import json
+from pathlib import Path
+
 import pytest
 import requests
 
@@ -65,6 +68,7 @@ def test_the_tool_schema_describes_three_functions_with_required_arguments():
         "get_calendar_day": ["date"],
         "get_weather": ["city", "date"],
         "get_train_connections": ["origin", "destination", "date"],
+        "create_appointment": ["date", "start", "end", "title"],
     }
 
 
@@ -409,3 +413,90 @@ def test_the_cities_are_read_from_the_index(http):
 def test_without_a_usable_index_there_are_no_cities(http, outcome):
     http.outcome = outcome
     assert tools.get_cities(BASE) == {}
+
+
+# --- create_appointment and IRREVERSIBLE_TOOLS ---------------------------------------
+
+
+def lines_of(path):
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+def test_an_appointment_is_written_as_one_json_line(calendar_file):
+    result = tools.create_appointment("2026-10-29", "17:00", "18:00", "Buffer")
+    expected = {
+        "date": "2026-10-29",
+        "start": "17:00",
+        "end": "18:00",
+        "title": "Buffer",
+    }
+    assert result == {"created": expected}
+    assert lines_of(calendar_file) == [expected]
+
+
+def test_the_var_folder_is_created_and_appointments_are_appended(calendar_file):
+    assert not calendar_file.parent.exists()
+    tools.create_appointment("2026-10-29", "17:00", "18:00", "First")
+    tools.create_appointment("2026-10-30", "09:00", "09:30", "Second")
+    assert [a["title"] for a in lines_of(calendar_file)] == ["First", "Second"]
+
+
+def test_every_line_is_valid_json_with_unix_line_ends_and_readable_umlauts(
+    calendar_file,
+):
+    tools.create_appointment("2026-10-29", "17:00", "18:00", "  Pufferzeit für Müller ")
+    raw = calendar_file.read_bytes()
+    assert raw.endswith(b"\n") and b"\r" not in raw
+    assert "Pufferzeit für Müller".encode() in raw  # stripped, not \u-escaped
+
+
+@pytest.mark.parametrize(
+    "date, start, end, title, message",
+    [
+        ("tomorrow", "17:00", "18:00", "x", "Invalid date"),
+        ("2026-02-30", "17:00", "18:00", "x", "Invalid date"),
+        ("2026-10-29", "5pm", "18:00", "x", "Invalid start"),
+        ("2026-10-29", "24:00", "25:00", "x", "Invalid start"),
+        ("2026-10-29", "17:00", "18:60", "x", "Invalid end"),
+        ("2026-10-29", None, "18:00", "x", "Invalid start"),
+        ("2026-10-29", "17:00", "", "x", "Invalid end"),
+        ("2026-10-29", "18:00", "17:00", "x", "must be later"),
+        ("2026-10-29", "17:00", "17:00", "x", "must be later"),
+        ("2026-10-29", "17:00", "18:00", "", "title"),
+        ("2026-10-29", "17:00", "18:00", "   ", "title"),
+        ("2026-10-29", "17:00", "18:00", None, "title"),
+        ("2026-10-29", "17:00", "18:00", "x" * 201, "too long"),
+    ],
+)
+def test_invalid_arguments_return_an_error_and_write_nothing(
+    calendar_file, date, start, end, title, message
+):
+    result = tools.create_appointment(date, start, end, title)
+    assert message in result["error"]
+    assert not calendar_file.exists()
+
+
+def test_a_file_that_cannot_be_written_is_an_error_not_a_crash(monkeypatch, tmp_path):
+    monkeypatch.setattr(tools, "CALENDAR_FILE", tmp_path)  # a folder, not a file
+    result = tools.create_appointment("2026-10-29", "17:00", "18:00", "Buffer")
+    assert "Could not save" in result["error"]
+
+
+def test_creating_an_appointment_sends_no_http_request(http, calendar_file):
+    tools.create_appointment("2026-10-29", "17:00", "18:00", "Buffer")
+    assert http.calls == []
+
+
+def test_the_default_calendar_file_is_var_calendar_jsonl_in_the_repository():
+    # The autouse fixture patches the constant, so read the real one from the source.
+    source = Path(tools.__file__).read_text(encoding="utf-8")
+    assert '"var" / "calendar.jsonl"' in source
+    repository = Path(tools.__file__).resolve().parent.parent
+    assert (repository / ".gitignore").read_text().split().count("var/") == 1
+
+
+def test_irreversible_tools_are_defined_once_and_all_exist():
+    names = {t["function"]["name"] for t in tools.TOOLS}
+    assert "create_appointment" in tools.IRREVERSIBLE_TOOLS
+    assert tools.IRREVERSIBLE_TOOLS <= names
+    assert not tools.IRREVERSIBLE_TOOLS & {"get_calendar_day", "get_weather"}

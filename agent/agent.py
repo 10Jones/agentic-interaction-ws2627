@@ -13,8 +13,11 @@ from openai import (
 )
 from openai.types.chat import ChatCompletion, ChatCompletionMessageParam
 
+from . import approval
 from .tools import (
+    IRREVERSIBLE_TOOLS,
     TOOLS,
+    create_appointment,
     get_calendar_day,
     get_calendar_range,
     get_cities,
@@ -36,6 +39,15 @@ MAX_RETRIES = 3
 # attempt number). The free tier allows only 8,000 tokens per minute, so a
 # rate limit (429) needs some time to clear.
 RETRY_WAIT_SECONDS = 10
+
+# Tool result after a denial in the condition preview. The model keeps planning with it.
+DENIED_RESULT = {
+    "error": (
+        "The user did not approve this action, so it was not carried out and nothing "
+        "was changed. Do not try the same action again. Tell the user and offer "
+        "alternatives."
+    )
+}
 
 
 def list_days(start: str | None, end: str | None) -> str:
@@ -109,7 +121,11 @@ def build_system_prompt(
         # "all of them in the same response (several tool calls at once) instead of "
         # "them in the same response (several tool calls at once) instead of one after another. "
         "Keep answers short and reply in the language of the question. "
-        "You can only read data, not create or change appointments."
+        "create_appointment adds a new appointment (date, start and end as "
+        "YYYY-MM-DD and HH:MM on a 24-hour clock, plus a short title) and cannot be "
+        "undone, so create one only when the user asks for it. If the user names a "
+        "duration, work out the end time yourself. "
+        "You cannot change or delete appointments."
     )
 
 
@@ -219,8 +235,10 @@ def run(task: str, cfg: dict, log) -> str:
             }
         )
 
+        # Parse all calls first: in preview the plan lists every irreversible call of
+        # this step before the first question.
+        calls = []
         for tc in tool_calls:
-            name = tc.function.name
             try:
                 args = json.loads(tc.function.arguments or "{}")
             except json.JSONDecodeError:
@@ -228,10 +246,33 @@ def run(task: str, cfg: dict, log) -> str:
             # Valid JSON is not always an object (e.g. a bare string).
             if not isinstance(args, dict):
                 args = {}
+            calls.append((tc, tc.function.name, args))
+
+        # The condition only changes this approval step, never prompt, tools or model.
+        preview = cfg["CONDITION"] == "preview"
+        planned = [(n, a) for _, n, a in calls if n in IRREVERSIBLE_TOOLS]
+        if preview and planned:
+            approval.show_plan(planned)
+        asked = 0
+
+        for tc, name, args in calls:
             log.log("tool_call", tool=name, args=args, duration_ms=llm_ms)
+            approved = True
+            if preview and name in IRREVERSIBLE_TOOLS:
+                asked += 1
+                log.log("approval_request", tool=name, args=args)
+                if cfg.get("AUTO_APPROVE"):
+                    approved, how = True, "AUTO_APPROVE=1"
+                else:
+                    approved = approval.ask(name, args, asked, len(planned))
+                    how = "user answer" if approved else "user answer or no input"
+                event = "approval_granted" if approved else "approval_denied"
+                log.log(event, tool=name, args=args, detail=how)
 
             t1 = time.perf_counter()
-            if name == "get_calendar_day":
+            if not approved:
+                result = dict(DENIED_RESULT)
+            elif name == "get_calendar_day":
                 result = get_calendar_day(args.get("date", ""), cfg["DATA_BASE_URL"])
             elif name == "get_weather" and args.get("end_date"):
                 result = get_weather_range(
@@ -251,6 +292,13 @@ def run(task: str, cfg: dict, log) -> str:
                     args.get("date", ""),
                     cfg["DATA_BASE_URL"],
                 )
+            elif name == "create_appointment":
+                result = create_appointment(
+                    args.get("date", ""),
+                    args.get("start", ""),
+                    args.get("end", ""),
+                    args.get("title", ""),
+                )
             else:
                 # report unknown tools back to the model instead of crashing
                 result = {"error": f"Unknown tool: {name}"}
@@ -265,6 +313,12 @@ def run(task: str, cfg: dict, log) -> str:
                 # Why did a tool fail? Without this the log only says ok=false.
                 detail=result.get("error", None),
             )
+            # In both conditions the user sees afterwards what an irreversible tool did.
+            if name in IRREVERSIBLE_TOOLS:
+                if approved:
+                    approval.report(name, args, result)
+                else:
+                    approval.report_denied(name, args)
 
             # tool_call_id links this result to the request above
             messages.append(
