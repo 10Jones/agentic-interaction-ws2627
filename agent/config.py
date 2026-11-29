@@ -1,11 +1,15 @@
 """Reads the configuration from the environment and the .env file."""
 
 import os
+from typing import Any
 
 from dotenv import load_dotenv
 
 # these must be set, either in real environment or in .env file
 REQUIRED = ["OPENAI_BASE_URL", "MODEL", "OPENAI_API_KEY", "DATA_BASE_URL"]
+
+# The two conditions of the study. CONDITION must be one of them, there is no default.
+CONDITIONS = ("preview", "direct")
 
 
 def load_config() -> dict:
@@ -17,7 +21,19 @@ def load_config() -> dict:
     missing = [k for k in REQUIRED if not os.getenv(k)]
     if missing:
         raise RuntimeError(f"Missing env variable: {', '.join(missing)}")
-    cfg = {k: os.environ[k] for k in REQUIRED}
+    # Any: the values are strings, except AUTO_APPROVE, which is a bool
+    cfg: dict[str, Any] = {k: os.environ[k] for k in REQUIRED}
     # remove trailing slash so URLs later do not produce "//"
     cfg["DATA_BASE_URL"] = cfg["DATA_BASE_URL"].rstrip("/")
+
+    # strip(): in the Windows cmd, "set CONDITION=preview && ..." keeps a trailing space
+    condition = os.getenv("CONDITION", "").strip()
+    if condition not in CONDITIONS:
+        shown = f"'{condition}'" if condition else "missing"
+        raise RuntimeError(
+            f"CONDITION must be one of: {', '.join(CONDITIONS)} (it is {shown})"
+        )
+    cfg["CONDITION"] = condition
+    # Only the exact value 1 approves actions without asking (condition preview).
+    cfg["AUTO_APPROVE"] = os.getenv("AUTO_APPROVE", "").strip() == "1"
     return cfg

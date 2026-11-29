@@ -7,8 +7,10 @@ from pathlib import Path
 
 
 class RunLogger:
-    def __init__(self, model: str, log_dir: str = "logs"):
+    def __init__(self, model: str, log_dir: str = "logs", condition: str | None = None):
         self.model = model
+        # Written to every line, so runs of both conditions can be told apart.
+        self.condition = condition
         # provide short random id for this run
         self.run_id = uuid.uuid4().hex[:12]
         Path(log_dir).mkdir(exist_ok=True)
@@ -21,8 +23,9 @@ class RunLogger:
         self._file = open(self.path, "a", encoding="utf-8") #noqa: SIM115
 
     def log(self, event, ok=True, tool=None, args=None, duration_ms=None, detail=None):
-        """Append one entry. 'event' is either user_task,
-        tool_call, tool_result, final, or error.
+        """Append one entry. 'event' is either user_task, tool_call, tool_result,
+        final, error or (condition preview) approval_request, approval_granted,
+        approval_denied.
         """
         entry = {
             # ISO 8601 in UTC
@@ -33,6 +36,7 @@ class RunLogger:
             "args": args,
             "ok": ok,
             "model": self.model,
+            "condition": self.condition,
             "duration_ms": duration_ms,
         }
         # additional field for further information such as the task text,

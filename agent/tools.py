@@ -1,7 +1,9 @@
 """Tool definition (what the model sees) and its implementation ( what we run)"""
 
 import datetime
+import json
 import re
+from pathlib import Path
 
 import requests
 from openai.types.chat import ChatCompletionToolParam
@@ -100,7 +102,50 @@ TOOLS: list[ChatCompletionToolParam] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "create_appointment",
+            "description": (
+                "Creates a new appointment in the calendar. This cannot be undone. "
+                "Use it only when the user asks for an appointment or a block of time."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "date": {
+                        "type": "string",
+                        "description": "Date in the format YYYY-MM-DD, e.g. 2026-10-29",
+                    },
+                    "start": {
+                        "type": "string",
+                        "description": "Start time, 24 hours, format HH:MM, e.g. 17:00",
+                    },
+                    "end": {
+                        "type": "string",
+                        "description": (
+                            "End time on the same day, 24 hours, format HH:MM, "
+                            "later than start"
+                        ),
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "Short title of the appointment",
+                    },
+                },
+                "required": ["date", "start", "end", "title"],
+            },
+        },
+    },
 ]
+
+# Tools whose effect cannot be undone. This is the only place that defines them:
+# the approval step in the agent loop decides on exactly these tools.
+IRREVERSIBLE_TOOLS = frozenset({"create_appointment"})
+
+# Created appointments are stored here (var/ in the repository folder, git-ignored).
+# The mock data stay unchanged, lookups still read only from there.
+CALENDAR_FILE = Path(__file__).resolve().parent.parent / "var" / "calendar.jsonl"
 
 # City codes end up in the URL path, so only plain characters are accepted.
 _CITY_CODE = re.compile(r"[a-z0-9_-]+")
@@ -109,6 +154,9 @@ _UMLAUTS = str.maketrans({"ä": "ae", "ö": "oe", "ü": "ue", "ß": "ss"})
 _NO_DATA = "No data for"
 # Longest period one get_weather call with end_date may cover.
 _MAX_RANGE_DAYS = 31
+# 24-hour time as in the calendar data, e.g. 07:05 or 17:00.
+_TIME = re.compile(r"([01]\d|2[0-3]):[0-5]\d")
+_MAX_TITLE_LENGTH = 200
 
 
 def get_calendar_range(base_url: str) -> tuple[str | None, str | None]:
@@ -281,3 +329,33 @@ def get_weather_range(city: str, start_date: str, end_date: str, base_url: str) 
         else:
             failed[day] = result["error"]
     return {"city": code, "days": days, "no_data": no_data, "failed": failed}
+
+
+def create_appointment(date: str, start: str, end: str, title: str) -> dict:
+    """Append one appointment as a JSON line to the local calendar file.
+
+    This is the irreversible tool: nothing in the agent removes a line again.
+    Errors are returned as {error: ...} so the model can correct its arguments.
+    """
+    if not _is_iso_date(date):
+        return {"error": f"Invalid date '{date}', expected format YYYY-MM-DD."}
+    for label, value in (("start", start), ("end", end)):
+        if not (isinstance(value, str) and _TIME.fullmatch(value)):
+            return {"error": f"Invalid {label} '{value}', expected format HH:MM."}
+    if end <= start:  # zero-padded HH:MM strings compare like times
+        return {"error": f"The end ({end}) must be later than the start ({start})."}
+    if not isinstance(title, str) or not title.strip():
+        return {"error": "The title must not be empty."}
+    title = title.strip()
+    if len(title) > _MAX_TITLE_LENGTH:
+        return {"error": f"The title is too long (maximum {_MAX_TITLE_LENGTH} characters)."}
+
+    appointment = {"date": date, "start": start, "end": end, "title": title}
+    try:
+        CALENDAR_FILE.parent.mkdir(parents=True, exist_ok=True)
+        # newline="\n": one JSON object per line, also on Windows
+        with CALENDAR_FILE.open("a", encoding="utf-8", newline="\n") as f:
+            f.write(json.dumps(appointment, ensure_ascii=False) + "\n")
+    except OSError as e:
+        return {"error": f"Could not save the appointment: {e}"}
+    return {"created": appointment}

@@ -5,9 +5,10 @@ Repository for the exercises of the "Agentic Human-AI Interaction" lecture - WS2
 ## Calendar Agent
 
 A small command-line agent that answers questions about a calendar, the weather and
-train connections. It uses an LLM (default: `openai/gpt-oss-20b` on Groq, via the
-OpenAI-compatible Chat Completions API) with tool calling. The agent reads all data
-from read-only mock data that is queried over HTTP.
+train connections and can create appointments. It uses an LLM (default:
+`openai/gpt-oss-20b` on Groq, via the OpenAI-compatible Chat Completions API) with
+tool calling. The agent reads all data from read-only mock data that is queried over
+HTTP. Appointments it creates are only stored locally (see "Creating appointments").
 
 ### Requirements
 
@@ -48,6 +49,7 @@ from read-only mock data that is queried over HTTP.
    MODEL=openai/gpt-oss-20b
    OPENAI_API_KEY=<your Groq API key>
    DATA_BASE_URL=<base URL of the mock data repository, without trailing slash>
+   CONDITION=preview
 ```
 
    | Variable          | Description                                                     |
@@ -56,6 +58,8 @@ from read-only mock data that is queried over HTTP.
    | `MODEL`           | Model name as sent to the endpoint                              |
    | `OPENAI_API_KEY`  | API key for the backend                                         |
    | `DATA_BASE_URL`   | Base URL of the mock data (calendar files are loaded from here) |
+   | `CONDITION`       | `preview` or `direct`, see "Conditions". No default: without it the agent does not run |
+   | `AUTO_APPROVE`    | Optional. `1` approves actions in `preview` without asking   |
 
    The `.env` file is listed in `.gitignore` and must not be committed.
 
@@ -77,6 +81,51 @@ python -m agent "When is my first appointment on 2026-11-03?"
 python -m agent "Which days between 26 and 30 October have no appointments?"
 python -m agent "How do I get to Munich on 29 Oct 2026, and do I need an umbrella?"
 ```
+
+### Conditions: preview and direct
+
+The environment variable `CONDITION` decides how irreversible actions are handled. It
+is the only difference between the two conditions: system prompt, tools and model are identical, and the model is never told which condition it runs in. If `CONDITION` is missing or has another value, the agent stops with an error message (exit code `1`).
+
+| `CONDITION` | Behaviour                                                                                           |
+| ----------- | --------------------------------------------------------------------------------------------------- |
+| `preview`   | The agent shows its plan and asks before every irreversible action, one at a time (`[y/N]`).        |
+| `direct`    | The agent executes the action without asking and reports afterwards.                                |
+
+Start both conditions with the same task:
+
+```cmd
+set CONDITION=preview
+python -m agent "Block one hour of buffer for me on 29 Oct 2026 at 17:00."
+
+set CONDITION=direct
+python -m agent "Block one hour of buffer for me on 29 Oct 2026 at 17:00."
+```
+
+PowerShell: `$env:CONDITION = "preview"; python -m agent "..."`.
+
+Linux / macOS: `CONDITION=preview python -m agent "..."`.
+
+(In the Windows cmd do not write a space before `&&`, as in `set CONDITION=preview&& python ...`,
+the space would become part of the value. The agent ignores surrounding spaces anyway.)
+
+- Plan, question and report are written to standard error. Standard output only contains the final answer.
+- A yes is `y`, `yes`, `j` or `ja`. Anything else, including no input at all (for example a closed stdin), is a no. The model then receives "the user did not approve this action" as the tool result and keeps planning; the run ends normally and nothing is written.
+- `AUTO_APPROVE=1` approves without asking (only relevant for `preview`).
+- Which tools are irreversible is defined in one place: `IRREVERSIBLE_TOOLS` in `agent/tools.py`. The approval step decides on these tools only; reading tools are never asked about.
+- If the model requests several irreversible actions at once, the plan lists all of them and then every action is asked about separately.
+- In both conditions a short report ("Done: ...") is printed to stderr after an irreversible tool has run, so the conditions differ only in the question before it.
+
+### Creating appointments
+
+`create_appointment(date, start, end, title)` appends one JSON line with exactly these
+fields to `var/calendar.jsonl` in the repository folder (the folder is created on
+demand and is listed in `.gitignore`). Dates are `YYYY-MM-DD`, times `HH:MM` on a 24-hour clock, the end must be later than the start. The mock data stay unchanged and calendar lookups still read only from there, so a created appointment does not show up in later lookups.
+
+### Approval dialog and the Amershi guidelines
+
+The approval dialog violates guideline G11 (make clear why the system did what it did):
+it only shows the raw action `create_appointment(...)` and gives no reason, so the user cannot see which part of the request the date, time and title were derived from. It also violates G9 (support efficient correction): the only choices are yes and no, so a wrong time can only be fixed by denying and typing the whole task again.
 
 ### How it works
 
@@ -102,12 +151,9 @@ as `{"error": "No data for ..."}`, and the system prompt tells it to say that no
 available instead of estimating values.
 
 The available day range is read at start-up from the index at `DATA_BASE_URL`
-(`days.first` and `days.last`) and passed to the model in the system prompt. If the
-index cannot be loaded, the agent still works without knowing the range. Requests for
-days outside the calendar return an error to the model, which then tells the user that
-no data is available.
+(`days.first` and `days.last`) and passed to the model in the system prompt. If the index cannot be loaded, the agent still works without knowing the range. Requests for days outside the calendar return an error to the model, which then tells the user that no data is available.
 
-Currently the agent can only read data; it cannot create or change appointments.
+The agent can create appointments, but it cannot change or delete them.
 
 ### Logging
 
@@ -118,10 +164,12 @@ Every run writes a log file to `logs/` (`<timestamp>_<run_id>.jsonl`, one JSON o
 | `ts`          | Timestamp, ISO 8601 (UTC)                                            |
 | `run_id`      | One ID per run                                                       |
 | `event`       | `user_task`, `tool_call`, `tool_result`, `final` or `error`          |
+| `event`       | `user_task`, `tool_call`, `tool_result`, `final` or `error`; in `preview` also `approval_request` and then `approval_granted` or `approval_denied` |
 | `tool`        | Tool name (for tool events)                                          |
 | `args`        | Tool arguments (for tool events)                                     |
 | `ok`          | Whether the step succeeded                                           |
 | `model`       | Model name as sent to the endpoint                                   |
+| `condition`   | `preview` or `direct`, on every line                                 |
 | `duration_ms` | Duration of the step in milliseconds                                 |
 | `detail`      | Optional extra information (task text, final answer or error message)|
 
@@ -136,10 +184,12 @@ for `tool_result` it is the duration of the tool execution.
 │   ├── __init__.py
 │   ├── __main__.py    # entry point (python -m agent)
 │   ├── agent.py       # agent loop and prompt
+│   ├── approval.py    # plan, question and report (stderr)
 │   ├── config.py      # reads the environment / .env
 │   ├── logger.py      # JSON Lines run log
 │   └── tools.py       # tool definitions, calendar, weather and train access
 ├── logs/              # created at runtime (git-ignored)
+├── var/               # created appointments, calendar.jsonl (git-ignored)
 ├── tests/             # contains pytests to test basic functionality
 ├── .env               # local configuration (git-ignored)
 ├── .env.example
