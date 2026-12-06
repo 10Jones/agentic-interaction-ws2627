@@ -1,4 +1,4 @@
-"""Entry point: python -m agent "<task>" """
+"""Entry points: python -m agent "<task>" and python -m agent --trigger"""
 
 import io
 import sys
@@ -8,6 +8,9 @@ from openai import OpenAIError
 from .agent import run
 from .config import load_config
 from .logger import RunLogger
+from .trigger import run_trigger
+
+USAGE = 'use the following: python -m agent "<task>" or python -m agent --trigger'
 
 
 def main() -> int:
@@ -17,15 +20,16 @@ def main() -> int:
             stream.reconfigure(encoding="utf-8")
 
     if len(sys.argv) < 2:
-        print(
-            'Missing task, use the following: python -m agent "<task>"', file=sys.stderr
-        )
+        print(f"Missing task, {USAGE}", file=sys.stderr)
         return 2
     if len(sys.argv) > 2:
-        print(
-            'Too many arguments, use the following: python -m agent "<task>"',
-            file=sys.stderr,
-        )
+        print(f"Too many arguments, {USAGE}", file=sys.stderr)
+        return 2
+    # --trigger is the second entry point: no task, the agent decides itself
+    triggered = sys.argv[1] == "--trigger"
+    # A mistyped option (--triger) must not be sent to the model as a task.
+    if sys.argv[1].startswith("--") and not triggered:
+        print(f"Unknown option {sys.argv[1]}, {USAGE}", file=sys.stderr)
         return 2
 
     # load config before logger, cause logger need config information.
@@ -36,9 +40,13 @@ def main() -> int:
         print(e, file=sys.stderr)
         return 1
 
-    log = RunLogger(cfg["MODEL"], condition=cfg["CONDITION"])
+    log = RunLogger(
+        cfg["MODEL"],
+        condition=cfg["CONDITION"],
+        origin="triggered" if triggered else "requested",
+    )
     try:
-        answer = run(sys.argv[1], cfg, log)
+        answer = run_trigger(cfg, log) if triggered else run(sys.argv[1], cfg, log)
     # if there is any failure (network, API, no answer) it is logged and reported
     except (OpenAIError, RuntimeError) as e:
         log.log("error", ok=False, detail=str(e))

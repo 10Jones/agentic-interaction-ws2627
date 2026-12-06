@@ -2,7 +2,7 @@
 
 import json
 import time
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 from openai import (
     APIConnectionError,
@@ -70,9 +70,16 @@ def build_system_prompt(
     start_date_calendar: str | None,
     end_date_calendar: str | None,
     cities: dict[str, str] | None = None,
+    now: datetime | None = None,
 ) -> str:
     # model does not have a date, so we need to provide a date for relative expressions like "tomorrow"
     today = date.today()
+    # A triggered run works at the time from the context (or NOW), not at the real one.
+    moment = (
+        f"The current date and time is {now:%Y-%m-%d %H:%M} ({now:%A}). "
+        if now
+        else f"Today is {today.isoformat()} ({today.strftime('%A')}). "
+    )
     # Only mention the range if it is known (the index may be unreachable).
     coverage = (
         f"The calendar covers {start_date_calendar} to {end_date_calendar}. "
@@ -96,7 +103,7 @@ def build_system_prompt(
         "You are a calendar and travel assistant. Answer questions only based on "
         "the data returned by your tools. Never invent appointments, weather "
         "values or train times.\n"
-        f"Today is {today.isoformat()} ({today.strftime('%A')}). "
+        f"{moment}"
         f"{coverage}"
         "Convert relative dates such as 'tomorrow', 'next Friday' or 'last week' "
         "into concrete dates. Weeks run from Monday to Sunday: 'this week' is the week "
@@ -118,13 +125,11 @@ def build_system_prompt(
         "in your answer. If a tool returns an error, tell the user that there is no "
         "data for that place or day. Never estimate or guess the missing values. "
         "Say that data is missing only for the cities and days you really checked. "
-        # "all of them in the same response (several tool calls at once) instead of "
-        # "them in the same response (several tool calls at once) instead of one after another. "
         "Keep answers short and reply in the language of the question. "
         "create_appointment adds a new appointment (date, start and end as "
         "YYYY-MM-DD and HH:MM on a 24-hour clock, plus a short title) and cannot be "
-        "undone, so create one only when the user asks for it. If the user names a "
-        "duration, work out the end time yourself. "
+        "undone, so create one only when the user asks for it or your task requires "
+        "it. If a duration is named, work out the end time yourself. "
         "You cannot change or delete appointments."
     )
 
@@ -177,7 +182,7 @@ def create_with_retry(
     raise RuntimeError(f"No usable model response after {MAX_RETRIES} attempts.")
 
 
-def run(task: str, cfg: dict, log) -> str:
+def run(task: str, cfg: dict, log, now: datetime | None = None) -> str:
     # The timeout keeps a hanging connection from blocking the run for minutes
     # (the SDK default is 10 minutes).
     client = OpenAI(
@@ -194,7 +199,7 @@ def run(task: str, cfg: dict, log) -> str:
         {
             "role": "system",
             "content": build_system_prompt(
-                start_date_calendar, end_date_calendar, cities
+                start_date_calendar, end_date_calendar, cities, now
             ),
         },
         {"role": "user", "content": task},

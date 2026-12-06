@@ -8,7 +8,7 @@ import io
 import json
 import re
 import sys
-from datetime import date
+from datetime import date, datetime
 from types import SimpleNamespace
 
 import openai
@@ -761,7 +761,12 @@ def test_direct_executes_without_asking_and_reports_afterwards(
     _llm, log = start_run(*block_script(), condition="direct")
     assert run(log) == "Blocked 17:00-18:00."
     assert saved(calendar_file) == [BLOCK]
-    assert events(read_log(log.path)) == ["user_task", "tool_call", "tool_result", "final"]
+    assert events(read_log(log.path)) == [
+        "user_task",
+        "tool_call",
+        "tool_result",
+        "final",
+    ]
     captured = capsys.readouterr()
     assert captured.out == ""
     assert "Done: create_appointment" in captured.err
@@ -874,9 +879,7 @@ def test_a_reading_and_a_writing_tool_run_through_in_both_conditions(
     assert saved(calendar_file) == [BLOCK, BLOCK]
 
 
-def test_invalid_appointment_arguments_go_back_to_the_model(
-    start_run, calendar_file
-):
+def test_invalid_appointment_arguments_go_back_to_the_model(start_run, calendar_file):
     bad = {**BLOCK, "end": "16:00"}
     llm, log = start_run(
         reply(tool_calls=[tool_call(bad, "c1", "create_appointment")]),
@@ -886,3 +889,31 @@ def test_invalid_appointment_arguments_go_back_to_the_model(
     assert run(log).startswith("Sorry")
     assert not calendar_file.exists()
     assert "must be later" in llm.requests[1][-1]["content"]
+
+
+# --- time of a triggered run ---------------------------------------------------------
+
+
+def test_the_prompt_uses_the_given_time_instead_of_today():
+    now = datetime(2026, 10, 29, 17, 5)
+    prompt = agent_module.build_system_prompt("2026-10-26", "2026-11-08", None, now)
+    assert "The current date and time is 2026-10-29 17:05 (Thursday)." in prompt
+    assert "Today is" not in prompt
+
+
+def test_the_prompt_without_a_given_time_still_says_today():
+    prompt = agent_module.build_system_prompt("2026-10-26", "2026-11-08")
+    assert "Today is" in prompt and "current date and time" not in prompt
+
+
+def test_the_loop_passes_the_time_to_the_prompt(start_run):
+    llm, log = start_run(reply("ok"))
+    agent_module.run("task", CFG, log, now=datetime(2026, 10, 29, 23, 10))
+    assert "2026-10-29 23:10" in llm.requests[0][0]["content"]
+
+
+def test_a_task_may_create_appointments_but_the_prompt_stays_condition_free():
+    prompt = agent_module.build_system_prompt("2026-10-26", "2026-11-08").lower()
+    assert "your task requires it" in prompt
+    for word in ("preview", "direct", "trigger", "signal"):
+        assert word not in prompt

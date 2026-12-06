@@ -6,7 +6,7 @@ import pytest
 
 from agent import __main__ as cli
 from agent import agent as agent_module
-from agent import tools
+from agent import tools, trigger
 from agent.logger import RunLogger
 from tests.helpers import (
     CFG,
@@ -210,3 +210,146 @@ def test_a_failing_tool_step_does_not_abort_the_run(
     (tool_result,) = [e for e in entries if e["event"] == "tool_result"]
     assert tool_result["ok"] is False  # the failed step is visible in the log ...
     assert events(entries)[-1] == "final"  # ... but the run still ends with an answer
+
+
+# --- the second entry point: --trigger -------------------------------------------------------
+
+CONTEXT = {
+    "now": "2026-10-29T17:40",
+    "quiet_hours": {"start": "22:00", "end": "07:00"},
+    "signals": [{"id": "s1", "text": "Train cancelled"}],
+}
+
+
+@pytest.fixture
+def serve_context(monkeypatch):
+    def serve(context):
+        class Response:
+            status_code, ok = 200, True
+
+            @staticmethod
+            def json():
+                return context
+
+        monkeypatch.setattr(trigger.requests, "get", lambda url, **kwargs: Response())
+
+    return serve
+
+
+def test_trigger_needs_no_task_and_no_other_argument(
+    monkeypatch, created_loggers, capsys
+):
+    assert run_cli(monkeypatch, "--trigger", "a task") == 2
+    err = capsys.readouterr().err
+    assert "--trigger" in err and 'python -m agent "<task>"' in err
+    assert created_loggers == []
+
+
+def test_trigger_prints_the_result_with_exit_code_0_and_logs_it_as_triggered(
+    monkeypatch, created_loggers, capsys
+):
+    monkeypatch.setattr(cli, "run_trigger", lambda cfg, log: "Quiet hours: nothing")
+    monkeypatch.setattr(cli, "run", lambda *a: pytest.fail("a task run was started"))
+    assert run_cli(monkeypatch, "--trigger") == 0
+    assert capsys.readouterr().out == "Quiet hours: nothing\n"
+    (log,) = created_loggers
+    assert log.origin == "triggered"
+    assert log.condition == CFG["CONDITION"]
+
+
+def test_a_task_run_is_logged_as_requested(monkeypatch, created_loggers):
+    monkeypatch.setattr(cli, "run", lambda task, cfg, log: "answer")
+    monkeypatch.setattr(cli, "run_trigger", lambda *a: pytest.fail("trigger started"))
+    assert run_cli(monkeypatch, "What is on Friday?") == 0
+    (log,) = created_loggers
+    assert log.origin == "requested"
+
+
+def test_a_broken_context_returns_1_and_is_logged(
+    monkeypatch, created_loggers, capsys, serve_context
+):
+    serve_context({"now": "2026-10-29T17:40", "signals": []})  # no quiet hours
+    assert run_cli(monkeypatch, "--trigger") == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "No quiet hours" in captured.err
+    (log,) = created_loggers
+    (entry,) = read_log(log.path)
+    assert entry["event"] == "error" and entry["ok"] is False
+    assert entry["origin"] == "triggered"
+
+
+def test_inside_quiet_hours_the_whole_command_does_nothing_and_says_why(
+    monkeypatch, created_loggers, capsys, serve_context, calendar_file
+):
+    serve_context(CONTEXT)
+    llm = script_the_model(monkeypatch)
+    monkeypatch.setattr(cli, "load_config", lambda: dict(CFG, NOW="2026-10-29T23:10"))
+    assert run_cli(monkeypatch, "--trigger") == 0
+    captured = capsys.readouterr()
+    assert "Quiet hours (22:00-07:00)" in captured.out
+    assert "2026-10-29 23:10" in captured.out
+    assert llm.requests == []
+    assert not calendar_file.exists()
+    (log,) = created_loggers
+    entries = read_log(log.path)
+    assert events(entries) == ["trigger", "final"]
+    assert {e["origin"] for e in entries} == {"triggered"}
+
+
+def test_without_a_signal_the_whole_command_does_nothing_and_says_why(
+    monkeypatch, created_loggers, capsys, serve_context
+):
+    serve_context({**CONTEXT, "signals": []})
+    llm = script_the_model(monkeypatch)
+    assert run_cli(monkeypatch, "--trigger") == 0
+    assert "No signal" in capsys.readouterr().out
+    assert llm.requests == []
+
+
+def test_with_a_signal_outside_quiet_hours_the_agent_acts_once_and_ends_by_itself(
+    monkeypatch, created_loggers, capsys, serve_context, calendar_file
+):
+    serve_context(CONTEXT)
+    appointment = {
+        "date": "2026-10-29",
+        "start": "17:00",
+        "end": "18:00",
+        "title": "Buffer",
+    }
+    llm = script_the_model(
+        monkeypatch,
+        reply(tool_calls=[tool_call(appointment, "c1", "create_appointment")]),
+        reply("Blocked an hour because the train was cancelled."),
+    )
+    assert run_cli(monkeypatch, "--trigger") == 0
+    assert (
+        capsys.readouterr().out == "Blocked an hour because the train was cancelled.\n"
+    )
+    assert len(llm.requests) == 2  # one tool round, then the answer: no loop
+    assert calendar_file.read_text().count("\n") == 1
+    (log,) = created_loggers
+    entries = read_log(log.path)
+    assert events(entries)[0] == "trigger" and events(entries)[-1] == "final"
+    assert {e["origin"] for e in entries} == {"triggered"}
+    assert entries[0]["args"]["signal"] == CONTEXT["signals"][0]
+
+
+@pytest.mark.parametrize("option", ["--triger", "--help", "--TRIGGER"])
+def test_an_unknown_option_is_a_usage_error_and_no_run_starts(
+    monkeypatch, created_loggers, capsys, option
+):
+    monkeypatch.setattr(cli, "run", lambda *a: pytest.fail("a task run was started"))
+    monkeypatch.setattr(cli, "run_trigger", lambda *a: pytest.fail("trigger started"))
+    assert run_cli(monkeypatch, option) == 2
+    err = capsys.readouterr().err
+    assert f"Unknown option {option}" in err and "--trigger" in err
+    assert created_loggers == []
+
+
+def test_a_task_that_only_contains_dashes_inside_is_still_a_task(
+    monkeypatch, created_loggers
+):
+    monkeypatch.setattr(cli, "run", lambda task, cfg, log: task)
+    assert run_cli(monkeypatch, "What is on Friday -- and Saturday?") == 0
+    

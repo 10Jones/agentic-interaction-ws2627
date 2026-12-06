@@ -5,7 +5,7 @@ import pytest
 from agent import config
 
 REQUIRED = ["OPENAI_BASE_URL", "MODEL", "OPENAI_API_KEY", "DATA_BASE_URL"]
-OPTIONAL = ["CONDITION", "AUTO_APPROVE"]
+OPTIONAL = ["CONDITION", "AUTO_APPROVE", "NOW"]
 
 
 @pytest.fixture(autouse=True)
@@ -30,7 +30,7 @@ def set_env(monkeypatch, **overrides):
         monkeypatch.setenv(name, value)
 
 
-def test_returns_exactly_the_four_variables_and_the_two_study_settings(monkeypatch):
+def test_returns_exactly_the_four_variables_and_the_study_settings(monkeypatch):
     set_env(monkeypatch)
     cfg = config.load_config()
     assert cfg == {
@@ -40,6 +40,7 @@ def test_returns_exactly_the_four_variables_and_the_two_study_settings(monkeypat
         "DATA_BASE_URL": "https://data.test/v1",
         "CONDITION": "direct",
         "AUTO_APPROVE": False,
+        "NOW": None,
     }
 
 
@@ -140,3 +141,30 @@ def test_only_the_value_1_turns_auto_approve_on(monkeypatch, value, expected):
     set_env(monkeypatch)
     monkeypatch.setenv("AUTO_APPROVE", value)
     assert config.load_config()["AUTO_APPROVE"] is expected
+
+
+# --- NOW ----------------------------------------------------------------------------
+
+
+def test_now_is_none_if_it_is_not_set(monkeypatch):
+    set_env(monkeypatch)
+    assert config.load_config()["NOW"] is None
+
+
+def test_now_is_passed_on_as_text_and_stripped(monkeypatch):
+    set_env(monkeypatch)
+    monkeypatch.setenv("NOW", " 2026-10-29T23:10 ")
+    assert config.load_config()["NOW"] == "2026-10-29T23:10"
+
+
+def test_an_empty_now_counts_as_not_set(monkeypatch):
+    set_env(monkeypatch)
+    monkeypatch.setenv("NOW", "   ")
+    assert config.load_config()["NOW"] is None
+
+
+def test_a_wrong_now_does_not_stop_ordinary_runs(monkeypatch):
+    # The format of NOW is only checked by --trigger.
+    set_env(monkeypatch)
+    monkeypatch.setenv("NOW", "tomorrow")
+    assert config.load_config()["NOW"] == "tomorrow"

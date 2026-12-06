@@ -60,6 +60,7 @@ HTTP. Appointments it creates are only stored locally (see "Creating appointment
    | `DATA_BASE_URL`   | Base URL of the mock data (calendar files are loaded from here) |
    | `CONDITION`       | `preview` or `direct`, see "Conditions". No default: without it the agent does not run |
    | `AUTO_APPROVE`    | Optional. `1` approves actions in `preview` without asking   |
+   | `NOW`             | Optional, only for `--trigger`: replaces the time from `context.json`, format `2026-10-29T23:10` |
 
    The `.env` file is listed in `.gitignore` and must not be committed.
 
@@ -122,6 +123,59 @@ the space would become part of the value. The agent ignores surrounding spaces a
 fields to `var/calendar.jsonl` in the repository folder (the folder is created on
 demand and is listed in `.gitignore`). Dates are `YYYY-MM-DD`, times `HH:MM` on a 24-hour clock, the end must be later than the start. The mock data stay unchanged and calendar lookups still read only from there, so a created appointment does not show up in later lookups.
 
+### Trigger: acting without a task
+
+`python -m agent --trigger` is the second entry point. It is given no task and decides
+for itself whether there is anything to do. It is a single run, as a cron entry would
+start it: no service, no endless loop. The run ends by itself.
+
+Time, quiet hours and signals come from `context.json` of the mock data, read on every
+run via `DATA_BASE_URL`, e.g.:
+
+```json
+{
+  "now": "2026-10-29T07:20",
+  "quiet_hours": ["22:00", "07:00"],
+  "home": "Ulm",
+  "signals": [{"type": "travel_time", "note": "Zwischen Standup in Ulm (bis 10:00) und Werkstattbesuch in München (ab 11:00) liegt keine Reisezeit im Kalender."}]
+}
+```
+
+The rule is decided in code (`agent/trigger.py`), not by the model, in this order:
+
+1. **Within quiet hours** the agent does nothing and says why (start counts, end does not;
+   a window like `22:00-07:00` runs over midnight).
+2. **Without a signal** (key missing, `null`, `[]`) it does nothing either and says why.
+3. **With a signal outside quiet hours** it turns the first signal into a task and works
+   on it with the same loop, tools and system prompt as a requested run (the model only
+   gets the time of the context instead of today's date). If there is no feasible
+   solution, the model creates nothing and says so. One run handles one signal. For
+   the type `travel_time` the task also says what feasible means: a train that departs
+   after the first appointment ends and after the current time and arrives before the
+   second appointment starts. Other types only get the general instruction. If `NOW`
+   is set, the task names only that time, not the `now` of the file.
+
+Whether the agent asks or acts directly is still decided by `CONDITION`, not by the
+trigger. The reason or the answer goes to standard output, plan, question and report to
+standard error. If the context cannot be read or does not look as expected (for example
+no quiet hours), the run ends with an error (exit code `1`) instead of guessing.
+
+`NOW` replaces the time from the context (same format as `now`). The quiet hours of
+the mock data are `22:00` to `07:00`: one call inside and one outside:
+
+```bash
+# Git Bash / Linux / macOS: inside quiet hours, does nothing and says why
+NOW=2026-10-29T23:10 CONDITION=direct python -m agent --trigger
+
+# outside quiet hours: acts if there is a signal
+NOW=2026-10-29T12:00 CONDITION=direct python -m agent --trigger
+```
+
+PowerShell: `$env:NOW = "2026-10-29T23:10"; $env:CONDITION = "direct"; python -m agent --trigger`.
+Without `NOW` the time of the context (07:20) is used, which is outside the quiet hours.
+`--trigger` takes no task, and an unknown option such as `--triger` is a usage error
+(exit code `2`) instead of being sent to the model as a task.
+
 ### Approval dialog and the Amershi guidelines
 
 The approval dialog violates guideline G11 (make clear why the system did what it did):
@@ -164,12 +218,13 @@ Every run writes a log file to `logs/` (`<timestamp>_<run_id>.jsonl`, one JSON o
 | `ts`          | Timestamp, ISO 8601 (UTC)                                            |
 | `run_id`      | One ID per run                                                       |
 | `event`       | `user_task`, `tool_call`, `tool_result`, `final` or `error`          |
-| `event`       | `user_task`, `tool_call`, `tool_result`, `final` or `error`; in `preview` also `approval_request` and then `approval_granted` or `approval_denied` |
+| `event`       | `user_task`, `tool_call`, `tool_result`, `final` or `error`; in `preview` also `approval_request` and then `approval_granted` or `approval_denied`; a triggered run starts with `trigger` (the signal in `args`, the decision in `detail`: `signal`, `quiet hours` or `no signal`) |
 | `tool`        | Tool name (for tool events)                                          |
 | `args`        | Tool arguments (for tool events)                                     |
 | `ok`          | Whether the step succeeded                                           |
 | `model`       | Model name as sent to the endpoint                                   |
 | `condition`   | `preview` or `direct`, on every line                                 |
+| `origin`      | `requested` (a task was given) or `triggered` (`--trigger`), on every line |
 | `duration_ms` | Duration of the step in milliseconds                                 |
 | `detail`      | Optional extra information (task text, final answer or error message)|
 
@@ -186,6 +241,7 @@ for `tool_result` it is the duration of the tool execution.
 │   ├── agent.py       # agent loop and prompt
 │   ├── approval.py    # plan, question and report (stderr)
 │   ├── config.py      # reads the environment / .env
+│   ├── trigger.py     # --trigger: read the context, quiet hours and signal rule
 │   ├── logger.py      # JSON Lines run log
 │   └── tools.py       # tool definitions, calendar, weather and train access
 ├── logs/              # created at runtime (git-ignored)

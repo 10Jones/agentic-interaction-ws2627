@@ -7,10 +7,18 @@ from pathlib import Path
 
 
 class RunLogger:
-    def __init__(self, model: str, log_dir: str = "logs", condition: str | None = None):
+    def __init__(
+        self,
+        model: str,
+        log_dir: str = "logs",
+        condition: str | None = None,
+        origin: str = "requested",
+    ):
         self.model = model
         # Written to every line, so runs of both conditions can be told apart.
         self.condition = condition
+        # "requested" (a task was given) or "triggered" (python -m agent --trigger)
+        self.origin = origin
         # provide short random id for this run
         self.run_id = uuid.uuid4().hex[:12]
         Path(log_dir).mkdir(exist_ok=True)
@@ -24,8 +32,8 @@ class RunLogger:
 
     def log(self, event, ok=True, tool=None, args=None, duration_ms=None, detail=None):
         """Append one entry. 'event' is either user_task, tool_call, tool_result,
-        final, error or (condition preview) approval_request, approval_granted,
-        approval_denied.
+        final, error, (condition preview) approval_request, approval_granted,
+        approval_denied or (--trigger) trigger.
         """
         entry = {
             # ISO 8601 in UTC
@@ -37,6 +45,7 @@ class RunLogger:
             "ok": ok,
             "model": self.model,
             "condition": self.condition,
+            "origin": self.origin,
             "duration_ms": duration_ms,
         }
         # additional field for further information such as the task text,

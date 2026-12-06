@@ -16,6 +16,7 @@ REQUIRED_FIELDS = {
     "ok",
     "model",
     "condition",
+    "origin",
     "duration_ms",
 }
 
@@ -24,8 +25,10 @@ REQUIRED_FIELDS = {
 def make_logger(tmp_path):
     loggers = []
 
-    def _make(model="test-model", condition=None):
-        log = RunLogger(model, log_dir=str(tmp_path / "logs"), condition=condition)
+    def _make(model="test-model", condition=None, origin="requested"):
+        log = RunLogger(
+            model, log_dir=str(tmp_path / "logs"), condition=condition, origin=origin
+        )
         loggers.append(log)
         return log
 
@@ -167,3 +170,20 @@ def test_the_condition_field_is_present_even_if_none_is_given(make_logger):
     log.log("user_task")
     (entry,) = read_log(log.path)
     assert entry["condition"] is None
+
+
+def test_a_run_is_requested_unless_it_says_otherwise(make_logger):
+    log = make_logger()
+    log.log("user_task", detail="task")
+    (entry,) = read_log(log.path)
+    assert entry["origin"] == "requested"
+
+
+def test_every_line_of_a_triggered_run_says_triggered(make_logger):
+    log = make_logger(origin="triggered")
+    log.log("trigger", args={"signal": {"id": "s1"}}, detail="signal")
+    log.log("user_task", detail="task")
+    log.log("final", detail="done")
+    entries = read_log(log.path)
+    assert [e["origin"] for e in entries] == ["triggered"] * 3
+    assert entries[0]["args"] == {"signal": {"id": "s1"}}
