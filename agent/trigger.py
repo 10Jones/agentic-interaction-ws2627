@@ -23,6 +23,20 @@ SIGNAL_KEYS = ("signals", "signal", "hints", "hinweise", "triggers")
 START_KEYS = ("start", "from", "begin")
 END_KEYS = ("end", "to", "until")
 
+# What "feasible" means for a known type of signal. Without this a small model tends to
+# book something that does not fit. Unknown types only get the general instruction.
+HINTS = {
+    "travel_time": (
+        "For this signal, look up the appointments of that day in the calendar and "
+        "the train connections between their places. A connection is feasible only "
+        "if it departs after the first appointment ends and after the current time, "
+        "and arrives before the second appointment starts. If one is feasible, block "
+        "the travel time with create_appointment from its departure to its arrival "
+        "(title with the route, for example 'Train Ulm - Muenchen'). If none is, or "
+        "there are no train data for that day, create nothing. "
+    ),
+}
+
 Window = tuple[time, time]
 
 
@@ -39,6 +53,7 @@ class Context:
     quiet_hours: list[Window]
     signals: list[Any]
     signal_key: str | None  # the key the signals were found under, None if none
+    now_key: str | None = None  # the key of the time in the file, None if it has none
 
 
 @dataclass
@@ -139,17 +154,17 @@ def _signals(value: Any) -> list[Any]:
 def parse_context(raw: Any, now_override: str | None = None) -> Context:
     if not isinstance(raw, dict):
         raise ContextError("The context must be a JSON object")
+    now_key, now_value = _first(raw, NOW_KEYS)
     if now_override:  # NOW replaces the time from the context
         now, source = _parse_now(now_override, "NOW"), "NOW"
+    elif now_key is None:
+        raise ContextError(
+            "No current time in the context (looked for "
+            f"{', '.join(NOW_KEYS)}; found: {', '.join(raw) or 'nothing'}). "
+            "NOW can replace it."
+        )
     else:
-        key, value = _first(raw, NOW_KEYS)
-        if key is None:
-            raise ContextError(
-                "No current time in the context (looked for "
-                f"{', '.join(NOW_KEYS)}; found: {', '.join(raw) or 'nothing'}). "
-                "NOW can replace it."
-            )
-        now, source = _parse_now(value, key), "context.json"
+        now, source = _parse_now(now_value, now_key), "context.json"
 
     key, value = _first(raw, QUIET_KEYS)
     if key is None:
@@ -161,7 +176,7 @@ def parse_context(raw: Any, now_override: str | None = None) -> Context:
     quiet_hours = _windows(value)
 
     signal_key, value = _first(raw, SIGNAL_KEYS)
-    return Context(raw, now, source, quiet_hours, _signals(value), signal_key)
+    return Context(raw, now, source, quiet_hours, _signals(value), signal_key, now_key)
 
 
 # --- the rule: decided in code, not by the model ----------------------------------------
@@ -185,8 +200,7 @@ def decide(ctx: Context) -> Decision:
         return Decision(
             False,
             "quiet hours",
-            f"Quiet hours ({start:%H:%M}-{end:%H:%M}): it is {stamp}, "
-            "so I do nothing.",
+            f"Quiet hours ({start:%H:%M}-{end:%H:%M}): it is {stamp}, so I do nothing.",
         )
     if not ctx.signals:
         return Decision(
@@ -199,7 +213,11 @@ def decide(ctx: Context) -> Decision:
 
 def build_task(ctx: Context, signal: Any) -> str:
     """Turn the signal into the task for the model. It never mentions the condition."""
-    rest = {k: v for k, v in ctx.raw.items() if k != ctx.signal_key}
+    # The time of the run is named once, in "Current time". A time in the file would
+    # contradict it when NOW replaces it, so it is left out of the rest.
+    rest = {k: v for k, v in ctx.raw.items() if k not in (ctx.signal_key, ctx.now_key)}
+    kind = signal.get("type") if isinstance(signal, dict) else None
+    hint = HINTS.get(kind, "") if isinstance(kind, str) else ""
     return (
         "A signal appeared in your context. Nobody asked you anything, so work out "
         "yourself what it requires.\n"
@@ -210,7 +228,9 @@ def build_task(ctx: Context, signal: Any) -> str:
         "the facts first (calendar, weather, train connections). If there is a "
         "feasible solution, carry it out, for example by creating an appointment. "
         "If there is no feasible solution, create nothing and say clearly that there "
-        "is none and why. Finish with a short statement of what you did or did not do."
+        "is none and why. "
+        f"{hint}"
+        "Finish with a short statement of what you did or did not do."
     )
 
 

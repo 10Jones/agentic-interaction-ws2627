@@ -333,3 +333,23 @@ def test_with_a_signal_outside_quiet_hours_the_agent_acts_once_and_ends_by_itsel
     assert events(entries)[0] == "trigger" and events(entries)[-1] == "final"
     assert {e["origin"] for e in entries} == {"triggered"}
     assert entries[0]["args"]["signal"] == CONTEXT["signals"][0]
+
+
+@pytest.mark.parametrize("option", ["--triger", "--help", "--TRIGGER"])
+def test_an_unknown_option_is_a_usage_error_and_no_run_starts(
+    monkeypatch, created_loggers, capsys, option
+):
+    monkeypatch.setattr(cli, "run", lambda *a: pytest.fail("a task run was started"))
+    monkeypatch.setattr(cli, "run_trigger", lambda *a: pytest.fail("trigger started"))
+    assert run_cli(monkeypatch, option) == 2
+    err = capsys.readouterr().err
+    assert f"Unknown option {option}" in err and "--trigger" in err
+    assert created_loggers == []
+
+
+def test_a_task_that_only_contains_dashes_inside_is_still_a_task(
+    monkeypatch, created_loggers
+):
+    monkeypatch.setattr(cli, "run", lambda task, cfg, log: task)
+    assert run_cli(monkeypatch, "What is on Friday -- and Saturday?") == 0
+    

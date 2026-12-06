@@ -130,8 +130,18 @@ for itself whether there is anything to do. It is a single run, as a cron entry 
 start it: no service, no endless loop. The run ends by itself.
 
 Time, quiet hours and signals come from `context.json` of the mock data, read on every
-run via `DATA_BASE_URL`. The rule is decided in code (`agent/trigger.py`), not by the
-model, in this order:
+run via `DATA_BASE_URL`, e.g.:
+
+```json
+{
+  "now": "2026-10-29T07:20",
+  "quiet_hours": ["22:00", "07:00"],
+  "home": "Ulm",
+  "signals": [{"type": "travel_time", "note": "Zwischen Standup in Ulm (bis 10:00) und Werkstattbesuch in München (ab 11:00) liegt keine Reisezeit im Kalender."}]
+}
+```
+
+The rule is decided in code (`agent/trigger.py`), not by the model, in this order:
 
 1. **Within quiet hours** the agent does nothing and says why (start counts, end does not;
    a window like `22:00-07:00` runs over midnight).
@@ -139,15 +149,19 @@ model, in this order:
 3. **With a signal outside quiet hours** it turns the first signal into a task and works
    on it with the same loop, tools and system prompt as a requested run (the model only
    gets the time of the context instead of today's date). If there is no feasible
-   solution, the model creates nothing and says so. One run handles one signal.
+   solution, the model creates nothing and says so. One run handles one signal. For
+   the type `travel_time` the task also says what feasible means: a train that departs
+   after the first appointment ends and after the current time and arrives before the
+   second appointment starts. Other types only get the general instruction. If `NOW`
+   is set, the task names only that time, not the `now` of the file.
 
 Whether the agent asks or acts directly is still decided by `CONDITION`, not by the
 trigger. The reason or the answer goes to standard output, plan, question and report to
 standard error. If the context cannot be read or does not look as expected (for example
 no quiet hours), the run ends with an error (exit code `1`) instead of guessing.
 
-`NOW` replaces the time from the context. One call inside and one outside quiet hours
-(the quiet hours of the mock data are assumed to include 23:10 and not 12:00):
+`NOW` replaces the time from the context (same format as `now`). The quiet hours of
+the mock data are `22:00` to `07:00`: one call inside and one outside:
 
 ```bash
 # Git Bash / Linux / macOS: inside quiet hours, does nothing and says why
@@ -158,7 +172,9 @@ NOW=2026-10-29T12:00 CONDITION=direct python -m agent --trigger
 ```
 
 PowerShell: `$env:NOW = "2026-10-29T23:10"; $env:CONDITION = "direct"; python -m agent --trigger`.
-Without `NOW` the time of the context is used.
+Without `NOW` the time of the context (07:20) is used, which is outside the quiet hours.
+`--trigger` takes no task, and an unknown option such as `--triger` is a usage error
+(exit code `2`) instead of being sent to the model as a task.
 
 ### Approval dialog and the Amershi guidelines
 

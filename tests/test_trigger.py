@@ -392,3 +392,132 @@ def test_a_broken_context_ends_as_a_context_error_before_the_model_is_asked(
     with pytest.raises(ContextError, match="No quiet hours"):
         trigger.run_trigger(trigger_cfg(), log)
     assert llm.requests == []
+
+
+# --- the real context.json of the mock data ---------------------------------------------
+
+REAL = {
+    "now": "2026-10-29T07:20",
+    "quiet_hours": ["22:00", "07:00"],
+    "home": "Ulm",
+    "signals": [
+        {
+            "type": "travel_time",
+            "note": (
+                "Zwischen Standup in Ulm (bis 10:00) und Werkstattbesuch in München "
+                "(ab 11:00) liegt keine Reisezeit im Kalender."
+            ),
+        }
+    ],
+}
+
+
+def test_the_real_context_is_read_completely():
+    ctx = trigger.parse_context(REAL)
+    assert ctx.now == datetime(2026, 10, 29, 7, 20)
+    assert ctx.now_source == "context.json"
+    assert ctx.quiet_hours == [(time(22), time(7))]
+    assert ctx.signals == REAL["signals"]
+    assert (ctx.now_key, ctx.signal_key) == ("now", "signals")
+
+
+def test_with_the_time_of_the_real_context_the_agent_acts_on_the_signal():
+    decision = trigger.decide(trigger.parse_context(REAL))
+    assert decision.act is True
+    assert decision.signal["type"] == "travel_time"
+
+
+@pytest.mark.parametrize(
+    "now, acts",
+    [
+        ("2026-10-29T23:10", False),  # the example of the task sheet
+        ("2026-10-29T22:00", False),  # the start of the quiet hours counts
+        ("2026-10-29T21:59", True),
+        ("2026-10-29T00:00", False),
+        ("2026-10-29T06:59", False),
+        ("2026-10-29T07:00", True),  # the end does not
+        ("2026-10-29T12:00", True),
+    ],
+)
+def test_the_quiet_hours_of_the_real_context_at_any_time(now, acts):
+    decision = trigger.decide(trigger.parse_context(REAL, now))
+    assert decision.act is acts
+    if not acts:
+        assert decision.reason == "quiet hours"
+        assert "Quiet hours (22:00-07:00)" in decision.message
+
+
+@pytest.mark.parametrize("signals", [[], None])
+def test_the_real_context_without_a_signal_does_nothing(signals):
+    decision = trigger.decide(trigger.parse_context({**REAL, "signals": signals}))
+    assert (decision.act, decision.reason) == (False, "no signal")
+
+
+def test_the_context_file_does_not_contradict_a_replaced_time():
+    ctx = trigger.parse_context(REAL, "2026-10-29T12:00")
+    task = trigger.build_task(ctx, ctx.signals[0])
+    assert "Current time: 2026-10-29T12:00" in task
+    assert "07:20" not in task  # the old time of the file is not repeated
+    assert '"home": "Ulm"' in task and "quiet_hours" in task
+
+
+def test_a_travel_time_signal_says_what_a_feasible_connection_is():
+    ctx = trigger.parse_context(REAL)
+    task = trigger.build_task(ctx, ctx.signals[0])
+    assert "departs after the first appointment ends and after the current time" in task
+    assert "arrives before the second appointment starts" in task
+    assert "create nothing" in task
+    assert "Werkstattbesuch in München" in task  # the signal itself is still there
+    for word in ("preview", "direct", "approv", "condition"):
+        assert word not in task.lower()
+
+
+def test_an_unknown_signal_type_gets_only_the_general_instruction():
+    ctx = ctx_for()
+    task = trigger.build_task(ctx, {"type": "something_new", "note": "x"})
+    assert "no feasible solution" in task
+    assert "departs after" not in task
+    assert trigger.build_task(ctx, "just a text") == trigger.build_task(
+        ctx, "just a text"
+    )
+
+
+def test_a_triggered_run_with_the_real_context_logs_the_signal(
+    start_run, serve_context, calendar_file
+):
+    serve_context(REAL)
+    appointment = {
+        **APPOINTMENT,
+        "start": "10:05",
+        "end": "10:55",
+        "title": "Zug Ulm - München",
+    }
+    llm, log = start_run(
+        reply(tool_calls=[tool_call(appointment, "c1", "create_appointment")]),
+        reply("Blocked the train 10:05-10:55."),
+        origin="triggered",
+    )
+    assert trigger.run_trigger(trigger_cfg(), log) == "Blocked the train 10:05-10:55."
+    assert json.loads(calendar_file.read_text()) == appointment
+    (start,) = entries_of(log, "trigger")
+    assert start["args"]["signal"] == REAL["signals"][0]
+    assert start["args"]["now"] == "2026-10-29T07:20"
+    assert {e["origin"] for e in read_log(log.path)} == {"triggered"}
+    task = llm.requests[0][1]["content"]
+    assert "Zwischen Standup in Ulm" in task
+    system_prompt = llm.requests[0][0]["content"]
+    assert "The current date and time is 2026-10-29 07:20" in system_prompt
+
+
+def test_a_replaced_time_inside_quiet_hours_stops_before_everything(
+    start_run, serve_context, calendar_file
+):
+    serve_context(REAL)
+    llm, log = start_run(origin="triggered")
+    text = trigger.run_trigger(trigger_cfg(NOW="2026-10-29T23:10"), log)
+    assert text.startswith("Quiet hours (22:00-07:00): it is 2026-10-29 23:10")
+    assert llm.requests == [] and not calendar_file.exists()
+    (start, final) = read_log(log.path)
+    assert start["args"]["now"] == "2026-10-29T23:10"
+    assert start["args"]["now_source"] == "NOW"
+    assert final["detail"] == text

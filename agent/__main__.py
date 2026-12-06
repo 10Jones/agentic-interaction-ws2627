@@ -27,6 +27,10 @@ def main() -> int:
         return 2
     # --trigger is the second entry point: no task, the agent decides itself
     triggered = sys.argv[1] == "--trigger"
+    # A mistyped option (--triger) must not be sent to the model as a task.
+    if sys.argv[1].startswith("--") and not triggered:
+        print(f"Unknown option {sys.argv[1]}, {USAGE}", file=sys.stderr)
+        return 2
 
     # load config before logger, cause logger need config information.
     # if there is an error with config, there will be no written logs so far
