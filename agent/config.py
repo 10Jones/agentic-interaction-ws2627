@@ -36,4 +36,7 @@ def load_config() -> dict:
     cfg["CONDITION"] = condition
     # Only the exact value 1 approves actions without asking (condition preview).
     cfg["AUTO_APPROVE"] = os.getenv("AUTO_APPROVE", "").strip() == "1"
+    # Optional, only used by --trigger: replaces the time from context.json.
+    # The format is checked there, so ordinary runs do not depend on it.
+    cfg["NOW"] = os.getenv("NOW", "").strip() or None
     return cfg

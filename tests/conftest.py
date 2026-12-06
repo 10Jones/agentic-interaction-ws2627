@@ -50,8 +50,8 @@ def start_run(monkeypatch, tmp_path):
 
     Usage: llm, log = start_run(reply(...), reply(...), calendar=FakeCalendar())
     The fakes `weather` and `transit` replace the two other tools the same way.
-    `condition` ("direct" or "preview") is written to the log; the tests' run()
-    helper uses it for the config. Then call agent_module.run("task", CFG, log).
+    `condition` ("direct" or "preview") and `origin` ("requested" or "triggered")
+    are written to the log; the tests' run() helper uses the condition for the config. Then call agent_module.run("task", CFG, log).
     """
     loggers = []
 
@@ -63,6 +63,7 @@ def start_run(monkeypatch, tmp_path):
         day_range=("2026-10-26", "2026-11-08"),
         cities=None,
         condition="direct",
+        origin="requested",
     ):
         llm = ScriptedLLM(*script)
 
@@ -82,7 +83,10 @@ def start_run(monkeypatch, tmp_path):
         if transit is not None:
             monkeypatch.setattr(agent_module, "get_train_connections", transit)
         log = RunLogger(
-            CFG["MODEL"], log_dir=str(tmp_path / "logs"), condition=condition
+            CFG["MODEL"],
+            log_dir=str(tmp_path / "logs"),
+            condition=condition,
+            origin=origin,
         )
         loggers.append(log)
         return llm, log
