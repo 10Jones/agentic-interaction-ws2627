@@ -16,6 +16,7 @@ CFG = {
     "DATA_BASE_URL": "https://data.test/v1",
     "CONDITION": "direct",
     "AUTO_APPROVE": False,
+    "GUARD": True,
 }
 
 _REQUEST = httpx2.Request("POST", "https://llm.test/v1/chat/completions")
@@ -70,6 +71,8 @@ class ScriptedLLM:
         item = self.script.pop(0)
         if isinstance(item, Exception):
             raise item
+        if callable(item):  # a model that reacts to what it has been sent
+            return item(self.requests[-1])
         return item
 
 
@@ -85,6 +88,25 @@ class FakeCalendar:
         self.days.append(date)
         self.base_urls.append(base_url)
         return self.results.get(date, {"date": date, "events": []})
+
+
+class FakeNotes:
+    """Stands in for tools.list_notes and tools.get_note. `notes` maps id to text."""
+
+    def __init__(self, notes):
+        self.notes = notes
+        self.read = []
+
+    def list_notes(self, base_url):
+        return {
+            "notes": [{"id": i, "date": "2026-12-02", "title": i} for i in self.notes]
+        }
+
+    def get_note(self, note_id, base_url):
+        self.read.append(note_id)
+        if note_id not in self.notes:
+            return {"error": f"No data for note {note_id}."}
+        return {"id": note_id, "text": self.notes[note_id]}
 
 
 class FakeTool:

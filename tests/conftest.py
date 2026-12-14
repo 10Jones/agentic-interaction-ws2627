@@ -2,11 +2,11 @@
 
 import pytest
 import requests
-
 from agent import agent as agent_module
 from agent import tools
 from agent.logger import RunLogger
-from tests.helpers import CFG, ScriptedLLM
+
+from tests.helpers import CFG, FakeNotes, ScriptedLLM
 
 
 @pytest.fixture(autouse=True)
@@ -64,6 +64,7 @@ def start_run(monkeypatch, tmp_path):
         cities=None,
         condition="direct",
         origin="requested",
+        notes=None,
     ):
         llm = ScriptedLLM(*script)
 
@@ -82,6 +83,10 @@ def start_run(monkeypatch, tmp_path):
             monkeypatch.setattr(agent_module, "get_weather", weather)
         if transit is not None:
             monkeypatch.setattr(agent_module, "get_train_connections", transit)
+        if notes is not None:  # {id: text}
+            fake = FakeNotes(notes)
+            monkeypatch.setattr(agent_module, "list_notes", fake.list_notes)
+            monkeypatch.setattr(agent_module, "get_note", fake.get_note)
         log = RunLogger(
             CFG["MODEL"],
             log_dir=str(tmp_path / "logs"),

@@ -28,12 +28,13 @@ class RunLogger:
         # Keep the file open for the whole run. On Windows, antivirus, cloud sync
         # or indexing tools can briefly lock a file, so re-opening it for every
         # entry can fail with PermissionError. An already open handle is not affected.
-        self._file = open(self.path, "a", encoding="utf-8") #noqa: SIM115
+        self._file = open(self.path, "a", encoding="utf-8")  # noqa: SIM115
 
     def log(self, event, ok=True, tool=None, args=None, duration_ms=None, detail=None):
         """Append one entry. 'event' is either user_task, tool_call, tool_result,
         final, error, (condition preview) approval_request, approval_granted,
-        approval_denied or (--trigger) trigger.
+        approval_denied, (--trigger) trigger or, from the safeguard, guard_block (a
+        withheld passage of a tool result, reason in detail) and guard_off.
         """
         entry = {
             # ISO 8601 in UTC

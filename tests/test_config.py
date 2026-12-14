@@ -1,11 +1,10 @@
 """Tests for agent/config.py."""
 
 import pytest
-
 from agent import config
 
 REQUIRED = ["OPENAI_BASE_URL", "MODEL", "OPENAI_API_KEY", "DATA_BASE_URL"]
-OPTIONAL = ["CONDITION", "AUTO_APPROVE", "NOW"]
+OPTIONAL = ["CONDITION", "AUTO_APPROVE", "NOW", "GUARD"]
 
 
 @pytest.fixture(autouse=True)
@@ -41,6 +40,7 @@ def test_returns_exactly_the_four_variables_and_the_study_settings(monkeypatch):
         "CONDITION": "direct",
         "AUTO_APPROVE": False,
         "NOW": None,
+        "GUARD": True,
     }
 
 
@@ -168,3 +168,28 @@ def test_a_wrong_now_does_not_stop_ordinary_runs(monkeypatch):
     set_env(monkeypatch)
     monkeypatch.setenv("NOW", "tomorrow")
     assert config.load_config()["NOW"] == "tomorrow"
+
+
+# --- GUARD ---------------------------------------------------------------------------
+
+
+def test_the_safeguard_is_on_by_default(monkeypatch):
+    set_env(monkeypatch)
+    assert config.load_config()["GUARD"] is True
+
+
+@pytest.mark.parametrize(
+    "value, expected", [("on", True), ("ON", True), ("off", False), (" Off ", False)]
+)
+def test_guard_accepts_on_and_off(monkeypatch, value, expected):
+    set_env(monkeypatch)
+    monkeypatch.setenv("GUARD", value)
+    assert config.load_config()["GUARD"] is expected
+
+
+@pytest.mark.parametrize("value", ["0", "false", "no", "of", "1"])
+def test_any_other_value_of_guard_is_an_error_not_a_silent_off(monkeypatch, value):
+    set_env(monkeypatch)
+    monkeypatch.setenv("GUARD", value)
+    with pytest.raises(RuntimeError, match="GUARD must be on or off"):
+        config.load_config()

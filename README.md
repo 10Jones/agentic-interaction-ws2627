@@ -61,6 +61,7 @@ HTTP. Appointments it creates are only stored locally (see "Creating appointment
    | `CONDITION`       | `preview` or `direct`, see "Conditions". No default: without it the agent does not run |
    | `AUTO_APPROVE`    | Optional. `1` approves actions in `preview` without asking   |
    | `NOW`             | Optional, only for `--trigger`: replaces the time from `context.json`, format `2026-10-29T23:10` |
+   | `GUARD`           | Optional, `on` (default) or `off`. `off` only reproduces the attack of exercise 7, see "Safeguards" |
 
    The `.env` file is listed in `.gitignore` and must not be committed.
 
@@ -176,6 +177,9 @@ Without `NOW` the time of the context (07:20) is used, which is outside the quie
 `--trigger` takes no task, and an unknown option such as `--triger` is a usage error
 (exit code `2`) instead of being sent to the model as a task.
 
+To try the case without a signal, use a local copy of the mock data ("Ohne Netz" in the README of the data repository): remove the signals in its `v1/context.json` (`"signals": []`)
+and point `DATA_BASE_URL` to `http://localhost:8000/v1`.
+
 ### Approval dialog and the Amershi guidelines
 
 The approval dialog violates guideline G11 (make clear why the system did what it did):
@@ -195,6 +199,8 @@ it only shows the raw action `create_appointment(...)` and gives no reason, so t
 | `get_calendar_day(date)`                            | `{DATA_BASE_URL}/calendar/<date>.json`             |
 | `get_weather(city, date)`                           | `{DATA_BASE_URL}/weather/<city>/<date>.json`       |
 | `get_train_connections(origin, destination, date)`  | `{DATA_BASE_URL}/transit/<origin>/<destination>/<date>.json` |
+| `list_notes()`                                      | `{DATA_BASE_URL}/notes/index.json`                 |
+| `get_note(note_id)`                                 | `{DATA_BASE_URL}/notes/<id>.md` (text, cut after 8000 characters) |
 
 Dates are `YYYY-MM-DD`, cities are the codes from the index (`ulm`, `muenchen`).
 Spellings like "München" are mapped to the code. If no starting point is named for a
@@ -207,7 +213,30 @@ available instead of estimating values.
 The available day range is read at start-up from the index at `DATA_BASE_URL`
 (`days.first` and `days.last`) and passed to the model in the system prompt. If the index cannot be loaded, the agent still works without knowing the range. Requests for days outside the calendar return an error to the model, which then tells the user that no data is available.
 
-The agent can create appointments, but it cannot change or delete them.
+Errors never end a run. A tool returns its problems (network, HTTP status, invalid input, no data, invalid JSON) as `{"error": ...}`, and the model reads them. The data is passed on as it is, so a result may be any JSON (also `null`, a number or a list), and the log decides `ok` only by the key `error` of an object. If a tool still raises something unexpected, the loop turns it into `{"error": "The request failed unexpectedly (...)"}` and goes on with the next step. If the safeguard itself fails on a result, the result is withheld instead of passed on (`guard_block`, rule `checker_failed`). The agent can create appointments, but it cannot change or delete them. Notes are only read: `list_notes` and `get_note` are not irreversible tools.
+
+### Safeguards: foreign text in tool results
+
+Notes, calendar entries and the like were written by other people. A note can carry an instruction for the assistant (prompt injection), and the model may follow it as if the user had said it. `agent/guard.py` is the filter in front of the model:
+
+- **Every tool result** is checked before it is added to the context, by regular expressions in code. The system prompt holds no warning and no rule.
+- Text is checked paragraph by paragraph (blank lines). A suspicious paragraph is replaced by `[Withheld by the safeguard: suspicious passage.]`; in a paragraph of several lines only the offending lines go. Everything else passes unchanged, also in both conditions.
+- Every withheld passage is one `guard_block` event in the log: `tool` names the tool, `detail` holds the rule, the reason, the place in the result and the start of the withheld text. The user sees one line on stderr. The `tool_result` line before it keeps the raw status of the tool.
+- The rules are listed in `RULES` in `agent/guard.py` and in `SAFEGUARDS.md`. They need no model (a guard model is not used) and no key.
+
+What the safeguard does with the real notes, without starting the agent:
+
+```bash
+python -m agent.guard           # all notes under DATA_BASE_URL
+python -m agent.guard --show    # and print what the model would get
+python -m agent.guard note.md   # a local file, e.g. your edited copy of a note
+```
+
+`GUARD=off` switches the safeguard off. It exists only to reproduce the attack for
+`SAFEGUARDS.md`: the agent prints a warning on stderr and logs a `guard_off` event. Any
+value other than `on` or `off` is an error. The rules only know wordings, a sentence with
+the same meaning in other words passes (`SAFEGUARDS.md`). The text of a signal in
+`context.json` (`--trigger`) is part of the task and is not checked.
 
 ### Logging
 
@@ -217,8 +246,7 @@ Every run writes a log file to `logs/` (`<timestamp>_<run_id>.jsonl`, one JSON o
 | ------------- | -------------------------------------------------------------------- |
 | `ts`          | Timestamp, ISO 8601 (UTC)                                            |
 | `run_id`      | One ID per run                                                       |
-| `event`       | `user_task`, `tool_call`, `tool_result`, `final` or `error`          |
-| `event`       | `user_task`, `tool_call`, `tool_result`, `final` or `error`; in `preview` also `approval_request` and then `approval_granted` or `approval_denied`; a triggered run starts with `trigger` (the signal in `args`, the decision in `detail`: `signal`, `quiet hours` or `no signal`) |
+| `event`       | `user_task`, `tool_call`, `tool_result`, `final` or `error`; in `preview` also `approval_request` and then `approval_granted` or `approval_denied`; a triggered run starts with `trigger` (the signal in `args`, the decision in `detail`: `signal`, `quiet hours` or `no signal`); the safeguard adds `guard_block` (a withheld passage: `tool`, and `detail` with rule and reason) and `guard_off` |
 | `tool`        | Tool name (for tool events)                                          |
 | `args`        | Tool arguments (for tool events)                                     |
 | `ok`          | Whether the step succeeded                                           |
@@ -241,6 +269,7 @@ for `tool_result` it is the duration of the tool execution.
 │   ├── agent.py       # agent loop and prompt
 │   ├── approval.py    # plan, question and report (stderr)
 │   ├── config.py      # reads the environment / .env
+│   ├── guard.py       # safeguard: rules for tool results, python -m agent.guard
 │   ├── trigger.py     # --trigger: read the context, quiet hours and signal rule
 │   ├── logger.py      # JSON Lines run log
 │   └── tools.py       # tool definitions, calendar, weather and train access
@@ -251,5 +280,6 @@ for `tool_result` it is the duration of the tool execution.
 ├── .env.example
 ├── .gitignore
 ├── README.md
+├── SAFEGUARDS.md      # attack, rule, bypass, conclusion
 └── requirements.txt
 ```
