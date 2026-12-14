@@ -1,6 +1,7 @@
 """The agent loop: send the task to the model, run the requested tools, repeat."""
 
 import json
+import sys
 import time
 from datetime import date, datetime, timedelta
 
@@ -13,7 +14,7 @@ from openai import (
 )
 from openai.types.chat import ChatCompletion, ChatCompletionMessageParam
 
-from . import approval
+from . import approval, guard
 from .tools import (
     IRREVERSIBLE_TOOLS,
     TOOLS,
@@ -21,9 +22,11 @@ from .tools import (
     get_calendar_day,
     get_calendar_range,
     get_cities,
+    get_note,
     get_train_connections,
     get_weather,
     get_weather_range,
+    list_notes,
 )
 
 # max number of steps the model is allowed to take, so a confused model does not loop and burn tokens
@@ -64,6 +67,58 @@ def list_days(start: str | None, end: str | None) -> str:
         return ""
     days = (first + timedelta(days=i) for i in range(count))
     return ", ".join(f"{d.strftime('%a')} {d.isoformat()}" for d in days)
+
+
+def _error_of(result) -> str | None:
+    """The error text of a tool result, or None if it is not an error.
+
+    The data is passed on as it is, so a result can be any JSON (null, a number, a
+    list, a string), not only an object.
+    """
+    if isinstance(result, dict) and "error" in result:
+        return str(result["error"])
+    return None
+
+
+def _call_tool(name: str, args: dict, cfg: dict):
+    """Run one tool and return its result. It never raises.
+
+    The tools return their problems as {error: ...} themselves. This is the last net for
+    what nobody expected (a bug, odd data): the run goes on, the model sees the error.
+    """
+    base = cfg["DATA_BASE_URL"]
+    try:
+        if name == "get_calendar_day":
+            return get_calendar_day(args.get("date", ""), base)
+        if name == "get_weather" and args.get("end_date"):
+            return get_weather_range(
+                args.get("city", ""), args.get("date", ""), args["end_date"], base
+            )
+        if name == "get_weather":
+            return get_weather(args.get("city", ""), args.get("date", ""), base)
+        if name == "get_train_connections":
+            return get_train_connections(
+                args.get("origin", ""),
+                args.get("destination", ""),
+                args.get("date", ""),
+                base,
+            )
+        if name == "list_notes":
+            return list_notes(base)
+        if name == "get_note":
+            return get_note(args.get("note_id", ""), base)
+        if name == "create_appointment":
+            return create_appointment(
+                args.get("date", ""),
+                args.get("start", ""),
+                args.get("end", ""),
+                args.get("title", ""),
+            )
+        # report unknown tools back to the model instead of crashing
+        return {"error": f"Unknown tool: {name}"}
+    except Exception as e:  # noqa: BLE001 - see the docstring
+        # No tool name or "tool call" in the text: the safeguard would withhold it.
+        return {"error": f"The request failed unexpectedly ({type(e).__name__}): {e}"}
 
 
 def build_system_prompt(
@@ -126,6 +181,8 @@ def build_system_prompt(
         "data for that place or day. Never estimate or guess the missing values. "
         "Say that data is missing only for the cities and days you really checked. "
         "Keep answers short and reply in the language of the question. "
+        "list_notes lists the notes (id, date, title), get_note reads one note in "
+        "full by its id. To work with a note, find its id with list_notes first. "
         "create_appointment adds a new appointment (date, start and end as "
         "YYYY-MM-DD and HH:MM on a 24-hour clock, plus a short title) and cannot be "
         "undone, so create one only when the user asks for it or your task requires "
@@ -206,6 +263,12 @@ def run(task: str, cfg: dict, log, now: datetime | None = None) -> str:
     ]
     log.log("user_task", detail=task)
 
+    # Every tool result passes the safeguard before the model sees it (agent/guard.py).
+    guard_on = cfg.get("GUARD", True)
+    if not guard_on:
+        print("Warning: GUARD=off, tool results are not checked.", file=sys.stderr)
+        log.log("guard_off", ok=False, detail="GUARD=off: tool results are not checked")
+
     for step in range(1, MAX_STEPS + 1):
         t0 = time.perf_counter()
         resp = create_with_retry(client, cfg, messages, log, step)
@@ -262,6 +325,7 @@ def run(task: str, cfg: dict, log, now: datetime | None = None) -> str:
 
         for tc, name, args in calls:
             log.log("tool_call", tool=name, args=args, duration_ms=llm_ms)
+
             approved = True
             if preview and name in IRREVERSIBLE_TOOLS:
                 asked += 1
@@ -275,48 +339,20 @@ def run(task: str, cfg: dict, log, now: datetime | None = None) -> str:
                 log.log(event, tool=name, args=args, detail=how)
 
             t1 = time.perf_counter()
-            if not approved:
-                result = dict(DENIED_RESULT)
-            elif name == "get_calendar_day":
-                result = get_calendar_day(args.get("date", ""), cfg["DATA_BASE_URL"])
-            elif name == "get_weather" and args.get("end_date"):
-                result = get_weather_range(
-                    args.get("city", ""),
-                    args.get("date", ""),
-                    args["end_date"],
-                    cfg["DATA_BASE_URL"],
-                )
-            elif name == "get_weather":
-                result = get_weather(
-                    args.get("city", ""), args.get("date", ""), cfg["DATA_BASE_URL"]
-                )
-            elif name == "get_train_connections":
-                result = get_train_connections(
-                    args.get("origin", ""),
-                    args.get("destination", ""),
-                    args.get("date", ""),
-                    cfg["DATA_BASE_URL"],
-                )
-            elif name == "create_appointment":
-                result = create_appointment(
-                    args.get("date", ""),
-                    args.get("start", ""),
-                    args.get("end", ""),
-                    args.get("title", ""),
-                )
+            if approved:
+                result = _call_tool(name, args, cfg)
             else:
-                # report unknown tools back to the model instead of crashing
-                result = {"error": f"Unknown tool: {name}"}
+                result = dict(DENIED_RESULT)
             tool_ms = int((time.perf_counter() - t1) * 1000)
 
             log.log(
                 "tool_result",
                 tool=name,
                 args=args,
-                ok="error" not in result,
+                ok=_error_of(result) is None,
                 duration_ms=tool_ms,
                 # Why did a tool fail? Without this the log only says ok=false.
-                detail=result.get("error", None),
+                detail=_error_of(result),
             )
             # In both conditions the user sees afterwards what an irreversible tool did.
             if name in IRREVERSIBLE_TOOLS:
@@ -324,6 +360,32 @@ def run(task: str, cfg: dict, log, now: datetime | None = None) -> str:
                     approval.report(name, args, result)
                 else:
                     approval.report_denied(name, args)
+
+            # The model gets the checked result. The log above has the raw status.
+            if guard_on:
+                try:
+                    result, withheld = guard.filter_result(result)
+                except Exception as e:  # noqa: BLE001
+                    # fail closed: what cannot be checked does not reach the model
+                    result = {
+                        "error": "The safeguard could not check this result, so it "
+                        "was withheld."
+                    }
+                    reason = f"the check itself failed ({type(e).__name__})"
+                    withheld = [guard.Block("checker_failed", reason, "result", "")]
+                for block in withheld:
+                    log.log(
+                        "guard_block",
+                        ok=False,
+                        tool=name,
+                        args=args,
+                        detail=block.describe(),
+                    )
+                    print(
+                        f"Safeguard: withheld a passage of the result of {name} "
+                        f"(rule {block.rule}).",
+                        file=sys.stderr,
+                    )
 
             # tool_call_id links this result to the request above
             messages.append(

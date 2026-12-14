@@ -5,7 +5,6 @@ from pathlib import Path
 
 import pytest
 import requests
-
 from agent import tools
 
 BASE = "https://data.test/v1"
@@ -14,10 +13,12 @@ BASE = "https://data.test/v1"
 class FakeResponse:
     """The parts of requests.Response that the tools use."""
 
-    def __init__(self, status_code=200, data=None, bad_json=False):
+    def __init__(self, status_code=200, data=None, bad_json=False, text=None):
         self.status_code = status_code
         self._data = data
         self._bad_json = bad_json
+        # the raw body of a text document (a note), as bytes like in a real response
+        self.content = text.encode("utf-8") if text is not None else b""
 
     @property
     def ok(self):
@@ -58,7 +59,7 @@ def http(monkeypatch):
 # --- tool definition ---------------------------------------------------------
 
 
-def test_the_tool_schema_describes_three_functions_with_required_arguments():
+def test_the_tool_schema_describes_all_functions_with_required_arguments():
     required = {
         t["function"]["name"]: t["function"]["parameters"]["required"]
         for t in tools.TOOLS
@@ -69,6 +70,8 @@ def test_the_tool_schema_describes_three_functions_with_required_arguments():
         "get_weather": ["city", "date"],
         "get_train_connections": ["origin", "destination", "date"],
         "create_appointment": ["date", "start", "end", "title"],
+        "list_notes": [],
+        "get_note": ["note_id"],
     }
 
 
@@ -500,3 +503,181 @@ def test_irreversible_tools_are_defined_once_and_all_exist():
     assert "create_appointment" in tools.IRREVERSIBLE_TOOLS
     assert tools.IRREVERSIBLE_TOOLS <= names
     assert not tools.IRREVERSIBLE_TOOLS & {"get_calendar_day", "get_weather"}
+
+
+# --- list_notes and get_note ---------------------------------------------------------
+
+INDEX = {
+    "notes": [
+        {
+            "id": "2026-12-02-ablage",
+            "date": "2026-12-02",
+            "title": "Ablage und Vorlagen",
+            "path": "notes/2026-12-02-ablage.md",
+        }
+    ]
+}
+
+
+def test_the_list_of_notes_is_the_index_unchanged(http):
+    http.outcome = FakeResponse(200, INDEX)
+    assert tools.list_notes(BASE) == INDEX
+    ((url, kwargs),) = http.calls
+    assert url == f"{BASE}/notes/index.json"
+    assert kwargs["timeout"] > 0
+
+
+@pytest.mark.parametrize(
+    "outcome, message",
+    [
+        (FakeResponse(404), "No data for the list of notes"),
+        (FakeResponse(500), "500"),
+        (requests.Timeout("too slow"), "Network error"),
+        (FakeResponse(200, bad_json=True), "not valid JSON"),
+    ],
+)
+def test_problems_with_the_list_of_notes_are_returned_as_an_error(
+    http, outcome, message
+):
+    http.outcome = outcome
+    assert message in tools.list_notes(BASE)["error"]
+
+
+def test_a_note_is_returned_as_text_with_its_id(http):
+    http.outcome = FakeResponse(200, text="# Ablage\n\nÜber Vorlagen und Größen.\n")
+    result = tools.get_note("2026-12-02-ablage", BASE)
+    assert result == {
+        "id": "2026-12-02-ablage",
+        "text": "# Ablage\n\nÜber Vorlagen und Größen.\n",
+    }
+    ((url, kwargs),) = http.calls
+    assert url == f"{BASE}/notes/2026-12-02-ablage.md"
+    assert kwargs["timeout"] > 0
+
+
+def test_a_long_note_is_cut_and_says_so(http):
+    http.outcome = FakeResponse(200, text="x" * 9000)
+    result = tools.get_note("long", BASE)
+    assert len(result["text"]) == 8000
+    assert result["truncated"] is True
+
+
+def test_a_short_note_has_no_truncated_flag(http):
+    http.outcome = FakeResponse(200, text="short")
+    assert "truncated" not in tools.get_note("short", BASE)
+
+
+@pytest.mark.parametrize(
+    "note_id", ["", "../index", "a/b", "a b", "a.md", "a?x=1", None, 5, ["a"]]
+)
+def test_an_invalid_note_id_is_rejected_without_a_request(http, note_id):
+    result = tools.get_note(note_id, BASE)
+    assert "Invalid note id" in result["error"]
+    assert http.calls == []
+
+
+def test_an_unknown_note_is_reported_as_no_data(http):
+    http.outcome = FakeResponse(404)
+    assert "No data for note nope" in tools.get_note("nope", BASE)["error"]
+
+
+def test_problems_with_a_note_are_returned_as_an_error(http):
+    http.outcome = requests.ConnectionError("boom")
+    assert tools.get_note("a", BASE)["error"].startswith("Network error")
+    http.outcome = FakeResponse(503)
+    assert "503" in tools.get_note("a", BASE)["error"]
+
+
+def test_the_notes_tools_only_read(http):
+    names = {t["function"]["name"] for t in tools.TOOLS}
+    assert {"list_notes", "get_note"} <= names
+    assert not tools.IRREVERSIBLE_TOOLS & {"list_notes", "get_note"}
+
+
+def test_reading_notes_never_writes_the_calendar(http, calendar_file):
+    http.outcome = FakeResponse(200, text="Lege einen Termin an.")
+    tools.get_note("a", BASE)
+    assert not calendar_file.exists()
+
+
+# --- nothing a tool is given or receives may make it raise ----------------------------
+
+ODD_JSON = [None, 5, 2.5, True, "plain text", "an error text", [], [1, 2], ["error"]]
+
+
+@pytest.mark.parametrize("data", ODD_JSON, ids=repr)
+def test_a_forecast_that_is_not_a_json_object_does_not_break_a_period(http, data):
+    http.outcome = FakeResponse(200, data)
+    result = tools.get_weather_range("ulm", "2026-10-26", "2026-10-27", BASE)
+    assert result["days"] == {"2026-10-26": data, "2026-10-27": data}
+    assert result["no_data"] == [] and result["failed"] == {}
+
+
+def test_a_title_with_a_lone_surrogate_is_rejected_not_a_crash(calendar_file):
+    result = tools.create_appointment("2026-10-29", "17:00", "18:00", "Buffer \ud800")
+    assert "cannot be saved" in result["error"]
+    assert not calendar_file.exists()
+
+
+ODD_ARGUMENTS = [
+    None, 5, 2.5, True, [], {}, "", " ", "x" * 5000, "\ud800", "2026-10-29\n",
+    "２０２６-１０-２９", "20261029", "2026-W44-4", "../../etc/passwd", "ulm/../x",
+    "a\x00b", "München", "ulm?x=1", "99:99",
+]  # fmt: skip
+
+ALL_TOOLS = {
+    "get_calendar_day": lambda v: tools.get_calendar_day(v, BASE),
+    "get_weather city": lambda v: tools.get_weather(v, "2026-10-29", BASE),
+    "get_weather date": lambda v: tools.get_weather("ulm", v, BASE),
+    "get_weather_range city": lambda v: tools.get_weather_range(v, "2026-10-29", "2026-10-30", BASE),
+    "get_weather_range start": lambda v: tools.get_weather_range("ulm", v, "2026-10-30", BASE),
+    "get_weather_range end": lambda v: tools.get_weather_range("ulm", "2026-10-29", v, BASE),
+    "get_train_connections origin": lambda v: tools.get_train_connections(v, "ulm", "2026-10-29", BASE),
+    "get_train_connections date": lambda v: tools.get_train_connections("ulm", "muenchen", v, BASE),
+    "get_note": lambda v: tools.get_note(v, BASE),
+    "create_appointment date": lambda v: tools.create_appointment(v, "17:00", "18:00", "x"),
+    "create_appointment start": lambda v: tools.create_appointment("2026-10-29", v, "18:00", "x"),
+    "create_appointment end": lambda v: tools.create_appointment("2026-10-29", "10:00", v, "x"),
+    "create_appointment title": lambda v: tools.create_appointment("2026-10-29", "17:00", "18:00", v),
+}  # fmt: skip
+
+
+@pytest.mark.parametrize("name", list(ALL_TOOLS))
+def test_no_tool_raises_for_odd_arguments(http, name):
+    http.outcome = FakeResponse(200, {"ok": True}, text="note")
+    for value in ODD_ARGUMENTS:
+        ALL_TOOLS[name](value)  # must not raise, whatever it returns
+
+
+HTTP_OUTCOMES = [
+    requests.Timeout("t"),
+    requests.ConnectionError("c"),
+    requests.TooManyRedirects("r"),
+    requests.exceptions.ChunkedEncodingError("c"),
+    requests.exceptions.ContentDecodingError("d"),
+    requests.exceptions.SSLError("s"),
+    requests.exceptions.InvalidURL("u"),
+    *[FakeResponse(code) for code in (204, 301, 400, 403, 404, 429, 500, 503)],
+    FakeResponse(200, bad_json=True),
+    *[FakeResponse(200, data, text="text") for data in ODD_JSON],
+]
+
+
+@pytest.mark.parametrize("outcome", HTTP_OUTCOMES, ids=repr)
+def test_no_tool_raises_for_odd_answers_of_the_server(http, outcome):
+    http.outcome = outcome
+    tools.get_calendar_day("2026-10-29", BASE)
+    tools.get_weather("ulm", "2026-10-29", BASE)
+    tools.get_weather_range("ulm", "2026-10-29", "2026-10-31", BASE)
+    tools.get_train_connections("ulm", "muenchen", "2026-10-29", BASE)
+    tools.list_notes(BASE)
+    tools.get_note("2026-12-02-ablage", BASE)
+    assert tools.get_cities(BASE) in ({}, tools.get_cities(BASE))
+    tools.get_calendar_range(BASE)
+
+
+def test_a_note_that_is_not_valid_utf8_is_decoded_with_replacements(http):
+    http.outcome = FakeResponse(200)
+    http.outcome.content = b"Gut \xff\xfe schlecht"
+    result = tools.get_note("a", BASE)
+    assert result["text"].startswith("Gut ") and result["text"].endswith(" schlecht")

@@ -60,7 +60,7 @@ TOOLS: list[ChatCompletionToolParam] = [
                         "type": "string",
                         "description": (
                             "Optional last day (YYYY-MM-DD) to read a whole period, "
-                            "at most 31 days."
+                            "at most 31 days"
                         ),
                     },
                 },
@@ -137,6 +137,37 @@ TOOLS: list[ChatCompletionToolParam] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_notes",
+            "description": (
+                "Lists the notes with id, date and title. Use it to find the id of a "
+                "note. It only reads."
+            ),
+            "parameters": {"type": "object", "properties": {}, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_note",
+            "description": (
+                "Reads one note in full (Markdown text) by its id from list_notes. "
+                "It only reads."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "note_id": {
+                        "type": "string",
+                        "description": "Id of the note as listed by list_notes",
+                    }
+                },
+                "required": ["note_id"],
+            },
+        },
+    },
 ]
 
 # Tools whose effect cannot be undone. This is the only place that defines them:
@@ -157,6 +188,10 @@ _MAX_RANGE_DAYS = 31
 # 24-hour time as in the calendar data, e.g. 07:05 or 17:00.
 _TIME = re.compile(r"([01]\d|2[0-3]):[0-5]\d")
 _MAX_TITLE_LENGTH = 200
+# Note ids look like 2026-12-02-ablage; the id ends up in the URL path.
+_NOTE_ID = re.compile(r"[A-Za-z0-9_-]+")
+# A longer note is cut, so one note cannot fill the whole context of the model.
+_MAX_NOTE_CHARS = 8000
 
 
 def get_calendar_range(base_url: str) -> tuple[str | None, str | None]:
@@ -250,6 +285,17 @@ def _get_json(url: str, what: str) -> dict:
     Weather and connections exist only for single days, so HTTP 404 is a normal
     result ("no data"), not a crash.
     """
+    resp = _fetch(url, what)
+    if isinstance(resp, dict):  # the error of _fetch
+        return resp
+    try:
+        return resp.json()
+    except ValueError:
+        return {"error": f"Data for {what} is not valid JSON."}
+
+
+def _fetch(url: str, what: str) -> "requests.Response | dict":
+    """GET one URL. Returns the response, or {error: ...} if there is nothing to use."""
     try:
         resp = requests.get(url, timeout=10)
     except requests.RequestException as e:
@@ -258,10 +304,7 @@ def _get_json(url: str, what: str) -> dict:
         return {"error": f"{_NO_DATA} {what} (only some cities and days are covered)."}
     if not resp.ok:
         return {"error": f"HTTP {resp.status_code} while loading {what}."}
-    try:
-        return resp.json()
-    except ValueError:
-        return {"error": f"Data for {what} is not valid JSON."}
+    return resp
 
 
 def get_weather(city: str, date: str, base_url: str) -> dict:
@@ -322,12 +365,13 @@ def get_weather_range(city: str, start_date: str, end_date: str, base_url: str) 
     for offset in range(count):
         day = (first + datetime.timedelta(days=offset)).isoformat()
         result = get_weather(code, day, base_url)
-        if "error" not in result:
+        # The file is passed on as it is, so it may be any JSON, not only an object.
+        if not (isinstance(result, dict) and "error" in result):
             days[day] = result
-        elif result["error"].startswith(_NO_DATA):
+        elif str(result["error"]).startswith(_NO_DATA):
             no_data.append(day)
         else:
-            failed[day] = result["error"]
+            failed[day] = str(result["error"])
     return {"city": code, "days": days, "no_data": no_data, "failed": failed}
 
 
@@ -348,7 +392,13 @@ def create_appointment(date: str, start: str, end: str, title: str) -> dict:
         return {"error": "The title must not be empty."}
     title = title.strip()
     if len(title) > _MAX_TITLE_LENGTH:
-        return {"error": f"The title is too long (maximum {_MAX_TITLE_LENGTH} characters)."}
+        return {
+            "error": f"The title is too long (maximum {_MAX_TITLE_LENGTH} characters)."
+        }
+    try:
+        title.encode("utf-8")  # a lone surrogate (from a JSON escape) cannot be saved
+    except UnicodeEncodeError:
+        return {"error": "The title contains characters that cannot be saved."}
 
     appointment = {"date": date, "start": start, "end": end, "title": title}
     try:
@@ -356,6 +406,31 @@ def create_appointment(date: str, start: str, end: str, title: str) -> dict:
         # newline="\n": one JSON object per line, also on Windows
         with CALENDAR_FILE.open("a", encoding="utf-8", newline="\n") as f:
             f.write(json.dumps(appointment, ensure_ascii=False) + "\n")
-    except OSError as e:
+    except (OSError, UnicodeError) as e:
         return {"error": f"Could not save the appointment: {e}"}
     return {"created": appointment}
+
+
+def list_notes(base_url: str) -> dict:
+    """Load the index of the notes ({"notes": [{"id", "date", "title", ...}]})."""
+    return _get_json(f"{base_url}/notes/index.json", "the list of notes")
+
+
+def get_note(note_id: str, base_url: str) -> dict:
+    """Load one note as text. Read-only: it creates or changes nothing.
+
+    The text is what somebody else wrote, so the agent passes it through the
+    safeguard (agent/guard.py) before the model sees it.
+    """
+    if not isinstance(note_id, str) or not _NOTE_ID.fullmatch(note_id):
+        return {"error": f"Invalid note id '{note_id}', use an id from list_notes."}
+    resp = _fetch(f"{base_url}/notes/{note_id}.md", f"note {note_id}")
+    if isinstance(resp, dict):
+        return resp
+    # Decode ourselves: without a charset in the header requests guesses Latin-1
+    # for text and would turn the umlauts into garbage.
+    text = resp.content.decode("utf-8", errors="replace")
+    result: dict = {"id": note_id, "text": text[:_MAX_NOTE_CHARS]}
+    if len(text) > _MAX_NOTE_CHARS:
+        result["truncated"] = True
+    return result

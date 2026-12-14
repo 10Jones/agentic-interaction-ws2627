@@ -39,4 +39,10 @@ def load_config() -> dict:
     # Optional, only used by --trigger: replaces the time from context.json.
     # The format is checked there, so ordinary runs do not depend on it.
     cfg["NOW"] = os.getenv("NOW", "").strip() or None
+    # The safeguard is on by default. GUARD=off exists only to reproduce an attack
+    # without it (see SAFEGUARDS.md). The agent warns on stderr and logs guard_off.
+    guard = os.getenv("GUARD", "").strip().lower() or "on"
+    if guard not in ("on", "off"):
+        raise RuntimeError(f"GUARD must be on or off (it is '{guard}')")
+    cfg["GUARD"] = guard == "on"
     return cfg
